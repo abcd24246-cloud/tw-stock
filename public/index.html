@@ -72,13 +72,13 @@
     <!-- 模組 4-3 ＆ 模組 2-6：頂端建議買進張數計算器（倉位控管）＋ 量能濾網可調參數 -->
     <section class="pos-ctrl-bar">
       <div class="pcb-head">
-        <strong>🧮 倉位風控 ＆ 量能濾網參數（修改後下方所有個股即時自動重算張數與篩選）</strong>
-        <span id="pcb-summary" style="font-size:0.78rem; color:#93c5fd;">單筆最大可承受虧損：15,000 元 ｜ 單檔最高投入上限：250,000 元</span>
+        <strong>🧮 倉位風控 ＆ 量能濾網參數（零股友善預設 10 萬元，修改後下方所有個股即時重算）</strong>
+        <span id="pcb-summary" style="font-size:0.78rem; color:#93c5fd;">單筆最大可承受虧損：1,500 元（1.5%）｜ 單檔最高資金上限：25,000 元（25%）</span>
       </div>
       <div class="pcb-grid">
         <div class="field">
           <label>💰 總操作資金（元）</label>
-          <input id="top-capital" type="number" value="1000000" step="50000" min="10000" />
+          <input id="top-capital" type="number" value="100000" step="10000" min="5000" />
         </div>
         <div class="field">
           <label>🛡️ 單筆最大虧損比例（%）</label>
@@ -328,7 +328,7 @@
       <!-- Card 3: Individual Stock Custom Position Sizing Detail (Synced with Top Bar Formula) -->
       <div class="card">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px;">
-          <strong style="font-size:0.98rem;">🧮 個股試算明細：「建議買進張數計算器」（已計入 0.6% 來回稅費成本）</strong>
+          <strong style="font-size:0.98rem;">🧮 個股試算明細：「建議買進股數計算器」（已含 max(0.6%, 40元) 來回稅費緩衝）</strong>
           <span style="font-size:0.78rem; color:var(--muted);">與頂端倉位設定連動，亦可在此微調單一股票預計買進價／停損價試算</span>
         </div>
 

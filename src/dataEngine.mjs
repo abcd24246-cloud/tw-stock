@@ -1158,37 +1158,61 @@ function getStatutoryMinReportPeriods(now = new Date()) {
   };
 }
 
-// Shared Position Sizing helper (模組 4-3 公式：供 LINE Bot 推播與後端共用)
+// Shared Position Sizing helper (零股友善：預設 100,000 元資金，來回成本取 max(收盤價*股數*0.006, 40) 攤提回每股)
 export function calculateSuggestedPosition(close, stopPrice, opts = {}) {
-  const capital = Number(opts.capital) > 0 ? Number(opts.capital) : (Number(process.env.DEFAULT_CAPITAL) || 1000000);
+  const capital = Number(opts.capital) > 0 ? Number(opts.capital) : (Number(process.env.DEFAULT_CAPITAL) || 100000);
   const riskPct = Number(opts.riskPct) > 0 ? Number(opts.riskPct) : 1.5;
   const maxPosPct = Number(opts.maxPosPct) > 0 ? Number(opts.maxPosPct) : 25;
 
-  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || close <= stopPrice) {
-    return { valid: false, lotsText: '無效停損', shares: 0, lots: 0, odd: 0, investAmt: 0, estLossAmt: 0, capital, riskPct, maxPosPct };
-  }
-  const maxLossBudget = capital * (riskPct / 100);
-  const perShareRisk = (close - stopPrice) + (close * 0.006);
-  if (perShareRisk <= 0) {
-    return { valid: false, lotsText: '無效停損', shares: 0, lots: 0, odd: 0, investAmt: 0, estLossAmt: 0, capital, riskPct, maxPosPct };
+  const priceDiff = close - stopPrice;
+  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || priceDiff <= 0) {
+    return { valid: false, lotsText: '無效停損', shares: 0, lots: 0, odd: 0, investAmt: 0, estLossAmt: 0, perShareRisk: 0, minFeeApplied: false, capital, riskPct, maxPosPct };
   }
 
-  const sharesByRisk = Math.floor(maxLossBudget / perShareRisk);
-  const sharesByCap = Math.floor((capital * (maxPosPct / 100)) / close);
+  const maxLossBudget = capital * (riskPct / 100);
+  const maxPosBudget = capital * (maxPosPct / 100);
+
+  // 同時滿足 (A) 0.6% 比例稅費上限 與 (B) 最低 40 元來回手續費緩衝上限：
+  // totalLoss(S) = S * priceDiff + max(close * S * 0.006, 40) <= maxLossBudget
+  const sharesByPctFee = Math.floor(maxLossBudget / (priceDiff + close * 0.006));
+  const sharesByMinFee = maxLossBudget > 40 ? Math.floor((maxLossBudget - 40) / priceDiff) : 0;
+  const sharesByRisk = Math.max(0, Math.min(sharesByPctFee, sharesByMinFee));
+  const sharesByCap = Math.floor(maxPosBudget / close);
+
   const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
   const lots = Math.floor(shares / 1000);
   const odd = shares % 1000;
+
+  const rawPctFee = close * shares * 0.006;
+  const totalFee = shares > 0 ? Math.max(rawPctFee, 40) : 0;
+  const minFeeApplied = shares > 0 && rawPctFee < 40;
+  const feePerShare = shares > 0 ? (totalFee / shares) : Math.max(close * 0.006, 40);
+  const perShareRisk = priceDiff + feePerShare;
+
   const investAmt = Math.round(shares * close);
-  const estLossAmt = Math.round(shares * perShareRisk);
+  const estLossAmt = shares > 0 ? Math.round(shares * perShareRisk) : 0;
+
+  let lotsText = '0 股 (預算不足)';
+  if (shares > 0) {
+    if (lots === 0) {
+      lotsText = `${odd} 股`;
+    } else if (odd === 0) {
+      lotsText = `${lots} 張`;
+    } else {
+      lotsText = `${lots} 張 ${odd} 股`;
+    }
+  }
 
   return {
     valid: true,
     shares,
     lots,
     odd,
-    lotsText: `${lots} 張 ${odd} 股`,
+    lotsText,
     investAmt,
     estLossAmt,
+    perShareRisk,
+    minFeeApplied,
     capital,
     riskPct,
     maxPosPct

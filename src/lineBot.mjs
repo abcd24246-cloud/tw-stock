@@ -151,7 +151,9 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   const undercutPass = Boolean(s.undercutEntryPass || (s.undercutReversal && k.ma20 !== null && k.close >= k.ma20 * 0.97 && !k.climaxExcluded));
   const sz = calculateSuggestedPosition(k.close, stopPrice);
   const posLine = sz.valid
-    ? `📦 建議買進：${sz.lotsText}（投入 ${fmtInt(sz.investAmt)} 元／停損虧 -${fmtInt(sz.estLossAmt)} 元）`
+    ? (sz.shares > 0
+      ? `📦 建議買進：${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)｜停損虧 -${fmtInt(sz.estLossAmt)} 元`
+      : `📦 建議買進：0 股 (單筆風險或資金上限不足)`)
     : `📦 建議買進：無效停損`;
 
   let light = '🟡 黃燈：已漲一段別追高（有貨續抱）';
@@ -325,7 +327,7 @@ export async function buildDailyReportText(universe, positionsInput = null) {
     lines.push(`🟢 今日現在可買清單：\n今天剛好沒有過關的綠燈買點股，空手忍住不亂買就是保護本金！`);
   } else {
     lines.push(`🟢 今日「現在可買」綠燈精選（前 ${greenList.length} 檔）：`);
-    lines.push(`(倉位基準：100萬資金｜單筆風險1.5%｜單檔上限25%)`);
+    lines.push(`(倉位基準：10萬資金｜單筆風險1.5%｜單檔上限25%)`);
     for (const s of greenList) {
       const k = s.kline;
       const stopP = k.swingStopLoss ?? k.suggestedStopLoss;
@@ -333,7 +335,7 @@ export async function buildDailyReportText(universe, positionsInput = null) {
       const riskStr = riskPct > 8 ? `風險 ${riskPct.toFixed(1)}% ⚠️>8%勿追` : `風險 ${riskPct.toFixed(1)}%`;
       const sz = calculateSuggestedPosition(k.close, stopP);
       const szStr = sz.valid
-        ? `📦建議買進：${sz.lotsText} (約${fmtInt(sz.investAmt)}元)`
+        ? (sz.shares > 0 ? `📦建議買進：${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)` : `📦建議買進：0 股 (預算不足)`)
         : `📦建議買進：無效停損`;
       const star = (s.undercutEntryPass && k.close <= k.ma20)
         ? '⚡破底翻綠燈 '
@@ -424,13 +426,16 @@ export async function handleLineWebhookEvents(events = []) {
         if (midList.length === 0) {
           msgLines.push(`今天剛好沒有符合「站穩上揚60日生命線＋業績成長」的中線好買點，耐心等待最安全！`);
         } else {
-          msgLines.push(`(倉位基準：100萬資金｜單筆風險1.5%｜單檔上限25%)`);
+          msgLines.push(`(倉位基準：10萬資金｜單筆風險1.5%｜單檔上限25%)`);
           for (const s of midList) {
             const k = s.kline;
             const stopP = k.midStopLoss ?? k.swingStopLoss ?? k.suggestedStopLoss;
             const riskPct = k.close > 0 ? +(((k.close - stopP) / k.close) * 100).toFixed(2) : 0;
             const riskStr = riskPct > 8 ? `風險 ${riskPct.toFixed(1)}% ⚠️>8%勿追` : `風險 ${riskPct.toFixed(1)}%`;
             const sz = calculateSuggestedPosition(k.close, stopP);
+            const szText = sz.valid
+              ? (sz.shares > 0 ? `${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)` : `0 股 (預算不足)`)
+              : '無效停損';
             const tag = s.midPowerGreen ? '⭐強力中線 ' : '🐢 ';
             const extraTags = [
               s.revYoY !== null ? `營收+${s.revYoY.toFixed(0)}%` : 'ETF',
@@ -441,7 +446,7 @@ export async function handleLineWebhookEvents(events = []) {
               `• ${tag}${s.code} ${s.name}（現價 ${fmtNum(k.close)}）\n` +
               `  [${extraTags}｜季線 ${fmtNum(k.ma60)}]\n` +
               `  🛑停損 ${fmtNum(stopP)} (${riskStr})\n` +
-              `  📦建議買進：${sz.valid ? `${sz.lotsText} (約${fmtInt(sz.investAmt)}元)` : '無效停損'}`
+              `  📦建議買進：${szText}`
             );
           }
         }

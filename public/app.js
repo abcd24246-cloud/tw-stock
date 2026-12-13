@@ -67,16 +67,17 @@ function evaluateDynamicVolume(s) {
   return { liquidityPass, climaxExcluded, climaxWarning, volBreakoutPass, mv5 };
 }
 
-// 【模組 4-3：建議買進張數計算器（倉位控管，含 0.6% 來回交易成本估算）】
+// 【模組 4-3：建議買進股數計算器（預設 100,000 元零股基準，來回成本取 max(收盤價*股數*0.006, 40) 攤提回每股）】
 function computePositionSize(close, stopPrice) {
-  const capital = Math.max(0, Number(el('top-capital')?.value) || 1000000);
+  const capital = Math.max(0, Number(el('top-capital')?.value) || 100000);
   const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
   const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
 
   const maxLossBudget = capital * (riskPct / 100);
   const maxPosBudget = capital * (maxPosPct / 100);
+  const priceDiff = close - stopPrice;
 
-  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || close <= stopPrice) {
+  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || priceDiff <= 0) {
     return {
       valid: false,
       lotsText: '無效停損',
@@ -85,43 +86,54 @@ function computePositionSize(close, stopPrice) {
       odd: 0,
       investAmt: 0,
       estLossAmt: 0,
+      perShareRisk: 0,
+      minFeeApplied: false,
       maxLossBudget,
       maxPosBudget
     };
   }
 
-  const perShareRisk = (close - stopPrice) + (close * 0.006);
-  if (perShareRisk <= 0) {
-    return {
-      valid: false,
-      lotsText: '無效停損',
-      shares: 0,
-      lots: 0,
-      odd: 0,
-      investAmt: 0,
-      estLossAmt: 0,
-      maxLossBudget,
-      maxPosBudget
-    };
-  }
-
-  const sharesByRisk = Math.floor(maxLossBudget / perShareRisk);
+  // 同時滿足 (A) 0.6% 比例稅費上限 與 (B) 最低 40 元來回手續費緩衝上限
+  const sharesByPctFee = Math.floor(maxLossBudget / (priceDiff + close * 0.006));
+  const sharesByMinFee = maxLossBudget > 40 ? Math.floor((maxLossBudget - 40) / priceDiff) : 0;
+  const sharesByRisk = Math.max(0, Math.min(sharesByPctFee, sharesByMinFee));
   const sharesByCap = Math.floor(maxPosBudget / close);
+
   const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
   const lots = Math.floor(shares / 1000);
   const odd = shares % 1000;
+
+  const rawPctFee = close * shares * 0.006;
+  const totalFee = shares > 0 ? Math.max(rawPctFee, 40) : 0;
+  const minFeeApplied = shares > 0 && rawPctFee < 40;
+  const feePerShare = shares > 0 ? (totalFee / shares) : Math.max(close * 0.006, 40);
+  const perShareRisk = priceDiff + feePerShare;
+
   const investAmt = Math.round(shares * close);
-  const estLossAmt = Math.round(shares * perShareRisk);
+  const estLossAmt = shares > 0 ? Math.round(shares * perShareRisk) : 0;
+
+  let lotsText = '0 股 (預算不足)';
+  if (shares > 0) {
+    if (lots === 0) {
+      lotsText = `${odd} 股`;
+    } else if (odd === 0) {
+      lotsText = `${lots} 張`;
+    } else {
+      lotsText = `${lots} 張 ${odd} 股`;
+    }
+  }
 
   return {
     valid: true,
     shares,
     lots,
     odd,
-    lotsText: `${lots} 張 ${odd} 股`,
+    lotsText,
     investAmt,
     estLossAmt,
     perShareRisk,
+    totalFee,
+    minFeeApplied,
     cappedByPos: sharesByCap < sharesByRisk,
     capital,
     riskPct,
@@ -132,7 +144,7 @@ function computePositionSize(close, stopPrice) {
 }
 
 function updateTopBarSummary() {
-  const capital = Math.max(0, Number(el('top-capital')?.value) || 1000000);
+  const capital = Math.max(0, Number(el('top-capital')?.value) || 100000);
   const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
   const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
   const sumEl = el('pcb-summary');
@@ -985,13 +997,15 @@ function renderList() {
       ? `<span class="badge badge-risk-danger" title="距離前波低點停損已超過 8%，離起漲點太遠、不宜追高！">⚠️ 停損距離 ${riskPct.toFixed(1)}% (&gt;8%勿追)</span>`
       : `<span class="badge badge-risk-safe">🛡️ 停損距離 ${riskPct.toFixed(1)}%</span>`;
 
-    // 【模組 4-3：針對每檔選出個股自動換算「整張＋零股」、預估投入金額、停損預估虧損金額】
+    // 【模組 4-3：針對每檔選出個股自動換算零股/整張、預估投入金額、停損預估虧損金額】
     const sz = computePositionSize(k.close, swingStop);
     const posRowHtml = sz.valid
-      ? `<div class="pos-size-row">
-           <span>📦 建議買進 <b style="color:#93c5fd;">${sz.lotsText}</b></span>
-           <span>投入 <b>${fmtInt(sz.investAmt)}</b> 元 ／ 停損虧 <b class="down">-${fmtInt(sz.estLossAmt)}</b> 元</span>
-         </div>`
+      ? (sz.shares > 0
+        ? `<div class="pos-size-row">
+             <span>📦 建議買進：<b style="color:#93c5fd;">${sz.lotsText}</b> (約 <b>${fmtInt(sz.investAmt)}</b> 元)</span>
+             <span>停損虧 <b class="down">-${fmtInt(sz.estLossAmt)}</b> 元</span>
+           </div>`
+        : `<div class="pos-size-row"><span>📦 建議買進：<b style="color:#fde047;">0 股（預算不足）</b></span></div>`)
       : `<div class="pos-size-row"><span>📦 建議買進：<b class="down">無效停損</b></span></div>`;
 
     return `
@@ -1521,11 +1535,11 @@ function recalcRisk() {
 
   updateTopBarSummary();
 
-  const capital = Math.max(0, Number(el('top-capital')?.value) || 1000000);
+  const capital = Math.max(0, Number(el('top-capital')?.value) || 100000);
   const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
   const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
 
-  localStorage.setItem('tw_screener_cap_v2', String(capital));
+  localStorage.setItem('tw_screener_cap_v3', String(capital));
   localStorage.setItem('tw_screener_risk_v2', String(riskPct));
   localStorage.setItem('tw_screener_maxpos_v2', String(maxPosPct));
 
@@ -1560,8 +1574,9 @@ function recalcRisk() {
   el('r-cost').textContent = `${fmtInt(sz.investAmt)} 元`;
   const costPctEl = el('r-cost-pct');
   if (costPctEl) costPctEl.textContent = `佔總操作資金 ${posRatio}%（上限 ${maxPosPct}%）`;
+  const feeNote = sz.minFeeApplied ? '最低40元手續費緩衝' : '0.6%稅費';
   el('r-max-loss').textContent = `-${fmtInt(sz.estLossAmt)} 元`;
-  el('r-loss-pct').textContent = `佔總資金 ${lossRatio}%（每股風險含 0.6% 稅費 = ${fmtNum(sz.perShareRisk)} 元）`;
+  el('r-loss-pct').textContent = `佔總資金 ${lossRatio}%（每股風險含${feeNote} = ${fmtNum(sz.perShareRisk)} 元）`;
   el('r-target').textContent = `${fmtNum(target2R)} 元`;
 }
 
@@ -1730,7 +1745,7 @@ function setupSearch() {
 
 // Wire up events
 function init() {
-  const savedCap = localStorage.getItem('tw_screener_cap_v2');
+  const savedCap = localStorage.getItem('tw_screener_cap_v3');
   const savedRisk = localStorage.getItem('tw_screener_risk_v2');
   const savedMaxPos = localStorage.getItem('tw_screener_maxpos_v2');
   const savedVolB = localStorage.getItem('tw_screener_vol_b_v2');
