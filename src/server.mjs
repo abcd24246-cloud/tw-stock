@@ -17,6 +17,7 @@ import {
   buildDailyReportText,
   handleLineWebhookEvents
 } from './lineBot.mjs';
+import { getCloudMemoryInfo } from './cloudStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -88,6 +89,7 @@ const server = http.createServer(async (req, res) => {
         instDates: universe.instDates,
         totalScanned: universe.totalScanned,
         marketWeather: universe.marketWeather,
+        cloudMemory: getCloudMemoryInfo(),
         watchlist,
         positions,
         stocks: [...universe.stocks, ...extraWatch],
@@ -158,10 +160,14 @@ const server = http.createServer(async (req, res) => {
         } else if (body.action === 'remove' && body.code) {
           const code = String(body.code).trim().toUpperCase();
           list = await savePositions(list.filter(x => x.code !== code));
+        } else if (body.action === 'migrate_if_empty' && Array.isArray(body.positions)) {
+          if (list.length === 0 && body.positions.length > 0) {
+            list = await savePositions(body.positions);
+          }
         } else if (body.action === 'sync' && Array.isArray(body.positions)) {
           list = await savePositions(body.positions);
         }
-        return sendJson(res, 200, { positions: list });
+        return sendJson(res, 200, { positions: list, cloudMemory: getCloudMemoryInfo() });
       }
     }
 

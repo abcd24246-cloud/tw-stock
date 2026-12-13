@@ -288,22 +288,69 @@ async function loadScreener(refresh = false) {
 
     state.stocks = data.stocks || [];
     state.marketWeather = data.marketWeather || null;
-    state.watchlist = localWatch !== null ? localWatch : (data.watchlist || []);
-    state.positions = localPos !== null ? localPos : (data.positions || []);
-    writeLocalJson(LS_WATCHLIST, state.watchlist);
-    writeLocalJson(LS_POSITIONS, state.positions);
     state.searchIndex = data.searchIndex || [];
 
-    renderWeatherBanner();
-
-    // Re-sync local positions to server so LINE bot also sees latest holdings
-    if (state.positions.length > 0) {
-      fetch('/api/positions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'sync', positions: state.positions })
-      }).catch(() => {});
+    const cloudInfo = data.cloudMemory || { enabled: false };
+    const memBadge = el('cloud-mem-badge');
+    if (memBadge) {
+      if (cloudInfo.enabled && !cloudInfo.error) {
+        memBadge.textContent = '☁️ 雲端永久記憶：保護中';
+        memBadge.style.background = 'rgba(34, 197, 94, 0.16)';
+        memBadge.style.color = '#86efac';
+        memBadge.style.borderColor = 'rgba(34, 197, 94, 0.5)';
+        memBadge.title = '已連結雲端永久保險箱！就算一個月不開網頁或換新手機，LINE 每天一樣記得你的持股！';
+      } else if (cloudInfo.enabled && cloudInfo.error) {
+        memBadge.textContent = '⚠️ 雲端記憶金鑰請檢查';
+        memBadge.style.background = 'rgba(239, 68, 68, 0.18)';
+        memBadge.style.color = '#fca5a5';
+        memBadge.style.borderColor = 'rgba(239, 68, 68, 0.5)';
+        memBadge.title = cloudInfo.error;
+      } else {
+        memBadge.textContent = '⚪ 本機記憶（待開通雲端庫）';
+        memBadge.style.background = 'rgba(148, 163, 184, 0.14)';
+        memBadge.style.color = '#cbd5e1';
+        memBadge.style.borderColor = 'rgba(148, 163, 184, 0.3)';
+        memBadge.title = '在 Render 設定 GITHUB_GIST_TOKEN 後即可開啟永久雲端記憶';
+      }
     }
+
+    if (cloudInfo.enabled && !cloudInfo.error) {
+      // Permanent Cloud Memory is active! Cloud is the source of truth across Phone, PC & LINE.
+      const serverPos = data.positions || [];
+      const alreadyMigrated = localStorage.getItem('tw_cloud_migrated_v1') === '1';
+      if (serverPos.length === 0 && Array.isArray(localPos) && localPos.length > 0 && !alreadyMigrated) {
+        // First-time seamless upload of existing phone holdings into Cloud Memory
+        state.positions = localPos;
+        localStorage.setItem('tw_cloud_migrated_v1', '1');
+        fetch('/api/positions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'migrate_if_empty', positions: localPos })
+        }).catch(() => {});
+      } else {
+        state.positions = serverPos;
+        localStorage.setItem('tw_cloud_migrated_v1', '1');
+      }
+      state.watchlist = Array.isArray(data.watchlist) ? data.watchlist : (localWatch || []);
+      writeLocalJson(LS_WATCHLIST, state.watchlist);
+      writeLocalJson(LS_POSITIONS, state.positions);
+    } else {
+      // Fallback when running locally without GITHUB_GIST_TOKEN
+      state.watchlist = localWatch !== null ? localWatch : (data.watchlist || []);
+      state.positions = localPos !== null ? localPos : (data.positions || []);
+      writeLocalJson(LS_WATCHLIST, state.watchlist);
+      writeLocalJson(LS_POSITIONS, state.positions);
+
+      if (state.positions.length > 0) {
+        fetch('/api/positions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'sync', positions: state.positions })
+        }).catch(() => {});
+      }
+    }
+
+    renderWeatherBanner();
 
     statusEl.textContent = `已自動巡邏 ${fmtInt(data.totalScanned)} 檔台股 ｜ 大戶最新資料日：${data.latestInstDate} ｜ 精選追蹤：${state.stocks.length} 檔`;
 

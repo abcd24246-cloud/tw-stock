@@ -10,6 +10,11 @@ import {
   fetchMarketWeather,
   evaluatePositionTrailing
 } from './dataEngine.mjs';
+import {
+  isCloudMemoryConfigured,
+  readCloudMemory,
+  writeCloudMemory
+} from './cloudStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LINE_USER_CACHE = path.resolve(__dirname, '..', 'data', 'line_user.json');
@@ -31,6 +36,10 @@ async function getSavedUserId() {
   if (process.env.LINE_USER_ID && process.env.LINE_USER_ID.trim()) {
     return process.env.LINE_USER_ID.trim();
   }
+  if (isCloudMemoryConfigured()) {
+    const cloud = await readCloudMemory(false);
+    if (cloud?.lineUserId) return cloud.lineUserId;
+  }
   try {
     const raw = await fs.readFile(LINE_USER_CACHE, 'utf8');
     const obj = JSON.parse(raw);
@@ -46,6 +55,12 @@ async function rememberUserId(userId) {
     await fs.mkdir(path.dirname(LINE_USER_CACHE), { recursive: true });
     await fs.writeFile(LINE_USER_CACHE, JSON.stringify({ userId, updatedAt: new Date().toISOString() }), 'utf8');
   } catch {}
+  if (isCloudMemoryConfigured()) {
+    const cloud = await readCloudMemory(false);
+    if (cloud?.lineUserId !== userId) {
+      await writeCloudMemory({ lineUserId: userId });
+    }
+  }
 }
 
 export async function getLineStatus() {
@@ -190,7 +205,7 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
 }
 
 export async function buildDailyReportText(universe, positionsInput = null) {
-  const positions = Array.isArray(positionsInput) ? positionsInput : (await getPositions());
+  const positions = Array.isArray(positionsInput) ? positionsInput : (await getPositions(true));
   const w = universe.marketWeather || (await fetchMarketWeather(false));
   const lines = [
     `🚦【台股紅綠燈】收盤提醒日報`,

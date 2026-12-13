@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  isCloudMemoryConfigured,
+  readCloudMemory,
+  writeCloudMemory
+} from './cloudStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -606,7 +611,13 @@ async function mapConcurrent(items, limit, fn) {
 let universeCache = null;
 let lastBuildTime = 0;
 
-export async function getWatchlist() {
+export async function getWatchlist(forceFresh = false) {
+  if (isCloudMemoryConfigured()) {
+    const cloud = await readCloudMemory(forceFresh);
+    if (cloud && Array.isArray(cloud.watchlist)) {
+      return cloud.watchlist;
+    }
+  }
   try {
     const raw = await fs.readFile(WATCHLIST_FILE, 'utf8');
     const arr = JSON.parse(raw);
@@ -620,10 +631,19 @@ export async function saveWatchlist(list) {
   await ensureDirs();
   const unique = [...new Set(list.map(x => String(x).trim()).filter(Boolean))];
   await fs.writeFile(WATCHLIST_FILE, JSON.stringify(unique, null, 2), 'utf8');
+  if (isCloudMemoryConfigured()) {
+    await writeCloudMemory({ watchlist: unique });
+  }
   return unique;
 }
 
-export async function getPositions() {
+export async function getPositions(forceFresh = false) {
+  if (isCloudMemoryConfigured()) {
+    const cloud = await readCloudMemory(forceFresh);
+    if (cloud && Array.isArray(cloud.positions)) {
+      return cloud.positions;
+    }
+  }
   try {
     const raw = await fs.readFile(POSITIONS_FILE, 'utf8');
     const arr = JSON.parse(raw);
@@ -637,6 +657,9 @@ export async function savePositions(list) {
   await ensureDirs();
   const clean = Array.isArray(list) ? list : [];
   await fs.writeFile(POSITIONS_FILE, JSON.stringify(clean, null, 2), 'utf8');
+  if (isCloudMemoryConfigured()) {
+    await writeCloudMemory({ positions: clean });
+  }
   return clean;
 }
 
