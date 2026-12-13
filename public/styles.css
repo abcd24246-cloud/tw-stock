@@ -405,7 +405,58 @@ body {
   padding: 16px;
 }
 
-/* Left Screener Funnel */
+/* Left Screener Funnel & Short/Mid Horizon Switch */
+.horizon-switch {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  background: var(--bg);
+  padding: 5px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+
+.horizon-btn {
+  background: transparent;
+  border: 1.5px solid transparent;
+  color: var(--muted);
+  border-radius: 8px;
+  padding: 8px 6px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  transition: all 0.16s;
+}
+
+.horizon-btn:hover {
+  color: var(--text);
+}
+
+.horizon-btn.active[data-horizon="short"] {
+  background: rgba(59, 130, 246, 0.2);
+  border-color: #3b82f6;
+  color: #dbeafe;
+}
+
+.horizon-btn.active[data-horizon="mid"] {
+  background: rgba(168, 85, 247, 0.22);
+  border-color: #a855f7;
+  color: #f3e8ff;
+}
+
+.hb-title {
+  font-size: 0.9rem;
+  font-weight: 800;
+}
+
+.hb-sub {
+  font-size: 0.72rem;
+  opacity: 0.9;
+}
+
 .filter-tabs {
   display: flex;
   flex-wrap: wrap;

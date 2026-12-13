@@ -150,6 +150,7 @@ const server = http.createServer(async (req, res) => {
             shares: Math.max(1, Math.round(Number(p.shares) || 100)),
             stopPrice: Number(p.stopPrice) || 0,
             targetPrice: Number(p.targetPrice) || 0,
+            horizon: p.horizon === 'mid' ? 'mid' : 'short',
             buyDate: p.buyDate || new Date().toISOString().slice(0, 10),
             isSim: p.isSim !== false
           };

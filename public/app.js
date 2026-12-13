@@ -1,13 +1,15 @@
+const savedHorizon = localStorage.getItem('tw_screener_horizon') === 'mid' ? 'mid' : 'short';
 const state = {
   stocks: [],
   watchlist: [],
   positions: [],
   searchIndex: [],
   marketWeather: null,
+  strategyHorizon: savedHorizon, // 'short' (20MA, 2~6w) | 'mid' (60MA, 2~6m)
   activeTab: 'sop_buy',
   onlyFundPass: true,
   showExtraMA: false,
-  chartZoomDays: window.innerWidth < 680 ? 20 : 30,
+  chartZoomDays: savedHorizon === 'mid' ? 90 : (window.innerWidth < 680 ? 20 : 30),
   tallChart: false,
   selectedCode: null,
   selectedStock: null,
@@ -53,10 +55,13 @@ function writeLocalJson(key, val) {
   } catch {}
 }
 
-// Client-side Trailing Stop evaluator (移動停利：賺錢自動墊高保底線)
+// Client-side Trailing Stop evaluator (支援 🏃短波段 與 🐢中線大波段 兩種寬度)
 function evaluatePositionClient(p, s) {
+  const isMid = p.horizon === 'mid';
   const cur = s?.kline?.close ?? p.buyPrice;
   const ma20 = s?.kline?.ma20 ?? null;
+  const ma60 = s?.kline?.ma60 ?? null;
+  const guideMa = isMid ? (ma60 ?? ma20) : ma20;
   const bars = s?.kline?.bars || [];
   const buyDate = p.buyDate || '2000-01-01';
 
@@ -68,23 +73,29 @@ function evaluatePositionClient(p, s) {
   }
 
   const buyPrice = Number(p.buyPrice) || cur;
-  const baseStop = Number(p.stopPrice) || +(buyPrice * 0.95).toFixed(2);
-  const targetPrice = Number(p.targetPrice) || +(buyPrice * 1.1).toFixed(2);
+  const baseStop = Number(p.stopPrice) || +(buyPrice * (isMid ? 0.92 : 0.95)).toFixed(2);
+  const targetPrice = Number(p.targetPrice) || +(buyPrice * (isMid ? 1.2 : 1.1)).toFixed(2);
   const peakGainPct = buyPrice > 0 ? ((peakPrice - buyPrice) / buyPrice) * 100 : 0;
 
   let trailingMode = 'none'; // 'none' | 'breakeven' | 'trailing'
   let effectiveStop = baseStop;
 
-  if (peakGainPct >= 15) {
-    const pull7 = +(peakPrice * 0.93).toFixed(2);
-    const lock55 = +(buyPrice + (peakPrice - buyPrice) * 0.55).toFixed(2);
-    const raised = Math.max(baseStop, pull7, lock55);
+  const trailTriggerPct = isMid ? 22 : 15;
+  const breakEvenTriggerPct = isMid ? 12 : 8;
+  const pullRatio = isMid ? 0.89 : 0.93;
+  const lockRatio = isMid ? 0.50 : 0.55;
+
+  if (peakGainPct >= trailTriggerPct) {
+    const pullStop = +(peakPrice * pullRatio).toFixed(2);
+    const lockStop = +(buyPrice + (peakPrice - buyPrice) * lockRatio).toFixed(2);
+    const maFloor = (isMid && ma60) ? +(ma60 * 0.98).toFixed(2) : 0;
+    const raised = Math.max(baseStop, pullStop, lockStop, maFloor <= cur ? maFloor : 0);
     if (raised > baseStop) {
       trailingMode = 'trailing';
       effectiveStop = raised;
     }
-  } else if (peakGainPct >= 8) {
-    const breakevenPlus = +(buyPrice * 1.012).toFixed(2);
+  } else if (peakGainPct >= breakEvenTriggerPct) {
+    const breakevenPlus = +(buyPrice * (isMid ? 1.018 : 1.012)).toFixed(2);
     if (breakevenPlus > baseStop) {
       trailingMode = 'breakeven';
       effectiveStop = breakevenPlus;
@@ -94,8 +105,8 @@ function evaluatePositionClient(p, s) {
   let alertType = 'safe_hold';
   if (effectiveStop > 0 && cur <= effectiveStop) {
     alertType = trailingMode !== 'none' && effectiveStop > buyPrice ? 'trailing_take_profit' : 'stop_loss';
-  } else if (ma20 !== null && cur < ma20 && trailingMode === 'none') {
-    alertType = 'below_ma20';
+  } else if (guideMa !== null && cur < guideMa && trailingMode === 'none') {
+    alertType = 'below_ma';
   } else if (trailingMode === 'trailing') {
     alertType = 'trailing_riding';
   } else if (targetPrice > 0 && cur >= targetPrice) {
@@ -103,8 +114,11 @@ function evaluatePositionClient(p, s) {
   }
 
   return {
+    isMid,
     cur,
     ma20,
+    ma60,
+    guideMa,
     peakPrice,
     peakGainPct,
     baseStop,
@@ -132,15 +146,117 @@ function renderWeatherBanner() {
   }
 }
 
-// Compute traffic-light classification for any stock in plain beginner terms
-function getTrafficLight(s) {
+// Compute traffic-light classification for any stock in plain beginner terms (supports both 'short' 20MA and 'mid' 60MA)
+function getTrafficLight(s, horizon = state.strategyHorizon) {
   const k = s.kline;
-  if (!k || k.ma20 === null) {
+  const isMid = horizon === 'mid';
+  const refMa = isMid ? k?.ma60 : k?.ma20;
+
+  if (!k || refMa === null || refMa === undefined) {
     return {
       color: 'yellow',
       badge: '🟡 資料不足先觀望',
-      headline: '🟡 黃燈：剛上市資料不足，先觀望不買',
-      reason: '這檔股票交易天數還不夠畫出藍色月線，新手先跳過看別檔。'
+      headline: isMid ? '🟡 黃燈：上市未滿一季，尚無 60 日生命線資料' : '🟡 黃燈：剛上市資料不足，先觀望不買',
+      reason: '這檔股票交易天數還不夠畫出防守均線，新手先跳過看別檔。'
+    };
+  }
+
+  if (isMid) {
+    const midSig = k.midSignalType;
+    const isETF = /^00/.test(s.code);
+    const fundOk = isETF || s.fundamentalPass;
+    const stopPrice = k.midStopLoss || +(refMa * 0.975).toFixed(2);
+    const riskGap = Math.max(k.close - stopPrice, k.close * 0.05);
+    const targetPrice = +(k.close + riskGap * 2.5).toFixed(2);
+    const buyZoneLow = refMa;
+    const buyZoneHigh = +(refMa * 1.07).toFixed(2);
+    const stormWarn = state.marketWeather?.status === 'storm'
+      ? ' ⚠️（目前大盤颳颱風，中線布局建議分 2～3 批慢慢買，不要一次買滿！）'
+      : '';
+
+    if (midSig === 'below') {
+      return {
+        color: 'red',
+        badge: '🔴 破生命線不買(中線走弱)',
+        headline: '🔴 中線紅燈：跌破 60 日紫色生命線！（中期走弱別碰）',
+        reason: `股價（${fmtNum(k.close)} 元）已跌到紫色 60 日生命線（${fmtNum(refMa)} 元）下方，代表過去三個月買進的人平均都套牢，中線波段絕不逆勢接刀！`,
+        p1Label: '🚫 空手可以買嗎？',
+        p1Val: '中線不買！',
+        p1Sub: `等重新站回生命線 ${fmtNum(refMa)} 元之上再觀察`,
+        p2Label: '🚨 手上抱中線怎麼辦？',
+        p2Val: `破線該下車（現價 ${fmtNum(k.close)}）`,
+        p2Sub: `已跌破紫色生命線 ${fmtNum(refMa)} 元大防守區`,
+        p3Label: '👀 中線重新轉強條件',
+        p3Val: `站回 ${fmtNum(refMa)} 元`,
+        p3Sub: '沒站回生命線前先保留現金',
+        stopPrice,
+        targetPrice
+      };
+    }
+
+    if ((midSig === 'buy_a' || midSig === 'buy_b') && fundOk) {
+      const isPower = Boolean(s.midPowerGreen);
+      const growthNote = !isETF && s.revYoY !== null ? `、營收比去年成長 +${s.revYoY.toFixed(1)}%` : '';
+      return {
+        color: 'green',
+        badge: isPower ? '⭐ 強力中線綠燈(業績＋生命線)' : '🐢 中線綠燈(靠近生命線)',
+        headline: isPower
+          ? '⭐ 強力中線綠燈：靠近 60 日生命線 ＋ 業績成長！（適合抱 2～6 個月）'
+          : '🐢 中線綠燈：站穩 60 日紫色生命線買點區！（不用天天盯盤）',
+        reason: `股價（${fmtNum(k.close)} 元）穩守在紫色 60 日生命線（${fmtNum(refMa)} 元）上方不遠處${growthNote}！買在這裡離中線大底很近，中間就算小跌幾天也不用怕被洗掉。${stormWarn}`,
+        p1Label: '📥 中線建議買進區（抱 2～6 個月）',
+        p1Val: `${fmtNum(k.close)} 元 附近`,
+        p1Sub: `中線理想布局區：${fmtNum(buyZoneLow)} ～ ${fmtNum(buyZoneHigh)} 元`,
+        p2Label: '🛑 跌破幾元認賠？（60日生命線防守）',
+        p2Val: `跌破 ${fmtNum(stopPrice)} 元 才賣`,
+        p2Sub: '沒破生命線前，幾天小震盪都不用理它！',
+        p3Label: '🎯 中線大波段收割目標',
+        p3Val: `波段目標 ${fmtNum(targetPrice)} 元`,
+        p3Sub: '賺超 12%~22% 管家會自動啟動「中線寬版移動停利」！',
+        stopPrice,
+        targetPrice
+      };
+    }
+
+    if (!fundOk && (midSig === 'buy_a' || midSig === 'buy_b')) {
+      return {
+        color: 'yellow',
+        badge: '🟡 業績偏弱中線先跳過',
+        headline: '🟡 中線黃燈：雖然站在季線上，但公司近期營收/獲利衰退，不適合抱長！',
+        reason: `抱 2～6 個月的中線最重視公司業績！這檔目前營收衰退或虧損，建議換挑有賺錢的「⭐ 強力中線綠燈」更安心。`,
+        p1Label: '⏳ 中線建議',
+        p1Val: '換挑業績成長股',
+        p1Sub: '中線只抱基本面健康的好公司',
+        p2Label: '🛑 若已持有・生命線防守',
+        p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
+        p2Sub: '跌破 60 日線下方務必出場',
+        p3Label: '🎯 若已持有・反彈參考',
+        p3Val: `約 ${fmtNum(targetPrice)} 元`,
+        p3Sub: '有賺可先分批落袋',
+        stopPrice,
+        targetPrice
+      };
+    }
+
+    const isFar = midSig === 'overheated';
+    return {
+      color: 'yellow',
+      badge: isFar ? '🟡 離季線太遠(有貨續抱)' : '🟡 中線順風抱牢(等回測買)',
+      headline: isFar
+        ? '🟡 中線黃燈：已經離季線很遠囉！（空手等回測再買 ／ 有貨繼續抱大波段）'
+        : '🟡 中線黃燈：中線多頭順風車行進中！（有貨抱牢別太早賣 ／ 空手等小跌）',
+      reason: `股價（${fmtNum(k.close)} 元）高出紫色 60 日生命線（${fmtNum(refMa)} 元）達 +${k.bias60}%。手上有貨的人只要沒跌破 ${fmtNum(stopPrice)} 元就一路抱著吃大魚；空手的人等它拉回靠近月線（${fmtNum(k.ma20)}）或季線再買！`,
+      p1Label: '⏳ 空手中線想買等幾元？',
+      p1Val: `等拉回 ${fmtNum(k.ma20 || buyZoneHigh)} 附近`,
+      p1Sub: `或靠近生命線 ${fmtNum(buyZoneLow)}~${fmtNum(buyZoneHigh)} 元`,
+      p2Label: '🛑 手上抱中線・幾元才賣？',
+      p2Val: `跌破 ${fmtNum(stopPrice)} 元 才賣`,
+      p2Sub: '沒跌破紫色生命線前，安心繼續抱！',
+      p3Label: '🎯 中線大波段參考目標',
+      p3Val: `${fmtNum(targetPrice)} 元（或破季線賣）`,
+      p3Sub: '中線就是靠「抱得住」賺大段價差',
+      stopPrice,
+      targetPrice
     };
   }
 
@@ -429,10 +545,11 @@ function renderButler() {
       statusBadge = '🚨 賣出警報：跌破保命價，該賣出了！';
       actionMsg = `現價 ${fmtNum(cur)} 元已跌破認賠賣出價 ${fmtNum(trail.effectiveStop)} 元！請照紀律賣出下車，保護本金。`;
       sellAlertCount++;
-    } else if (trail.alertType === 'below_ma20') {
+    } else if (trail.alertType === 'below_ma' || trail.alertType === 'below_ma20') {
       boxCls = 'alert-warn';
-      statusBadge = '⚠️ 警戒：跌到藍色月線下面囉！';
-      actionMsg = `現價 ${fmtNum(cur)} 元跌破藍線（${fmtNum(ma20)} 元）開始轉弱；一旦跌破 ${fmtNum(trail.effectiveStop)} 元務必賣出！`;
+      const lineTitle = trail.isMid ? `紫色60日生命線（${fmtNum(trail.guideMa)} 元）` : `藍色月線（${fmtNum(trail.guideMa)} 元）`;
+      statusBadge = `⚠️ 警戒：跌到${trail.isMid ? '紫色生命線' : '藍色月線'}下面囉！`;
+      actionMsg = `現價 ${fmtNum(cur)} 元跌破${lineTitle}開始轉弱；一旦跌破 ${fmtNum(trail.effectiveStop)} 元務必賣出！`;
       sellAlertCount++;
     } else if (trail.alertType === 'trailing_riding') {
       boxCls = 'alert-trail';
@@ -447,16 +564,19 @@ function renderButler() {
       profitAlertCount++;
     }
 
+    const horizonTag = p.horizon === 'mid'
+      ? `<span style="font-size:0.7rem; background:rgba(168,85,247,0.25); color:#e9d5ff; padding:1px 6px; border-radius:4px;">🐢中線</span>`
+      : `<span style="font-size:0.7rem; background:rgba(59,130,246,0.2); color:#bfdbfe; padding:1px 6px; border-radius:4px;">🏃短波段</span>`;
     const modeTag = p.isSim
-      ? `<span style="font-size:0.7rem; background:#334155; color:#cbd5e1; padding:1px 6px; border-radius:4px;">模擬練習</span>`
-      : `<span style="font-size:0.7rem; background:rgba(59,130,246,0.25); color:#93c5fd; padding:1px 6px; border-radius:4px;">真實持股</span>`;
+      ? `<span style="font-size:0.7rem; background:#334155; color:#cbd5e1; padding:1px 6px; border-radius:4px;">模擬</span>`
+      : `<span style="font-size:0.7rem; background:rgba(34,197,94,0.22); color:#86efac; padding:1px 6px; border-radius:4px;">真錢</span>`;
 
     return `
       <div class="pos-card ${boxCls}" data-pos-code="${p.code}">
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
-          <div style="font-weight:800; font-size:0.96rem; display:flex; align-items:center; gap:6px;">
+          <div style="font-weight:800; font-size:0.95rem; display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
             <span>${p.code} ${s?.name || p.name}</span>
-            ${modeTag}
+            ${horizonTag}${modeTag}
           </div>
           <button class="btn-close-pos btn" data-remove-code="${p.code}" style="padding:2px 8px; font-size:0.74rem;" title="移除這筆提醒">💰 已賣出移除</button>
         </div>
@@ -504,12 +624,28 @@ function renderButler() {
 
 function getFilteredStocks() {
   const tab = state.activeTab;
+  const isMid = state.strategyHorizon === 'mid';
   const checkFund = state.onlyFundPass && tab !== 'watchlist';
   const heldCodes = new Set((state.positions || []).map(p => p.code));
 
   let list = state.stocks.filter(s => {
     if (!s.kline) return false;
     if (checkFund && !s.fundamentalPass && !/^00/.test(s.code)) return false;
+
+    if (tab === 'watchlist') {
+      return state.watchlist.includes(s.code) || heldCodes.has(s.code);
+    }
+    if (tab === 'whale_lock') {
+      return s.whaleLock === 'heavy' || s.whaleLock === 'mild' || (s.trustStreak >= 3 && s.trust5dSharePct >= 1.0);
+    }
+
+    if (isMid) {
+      const midSig = s.kline.midSignalType;
+      if (tab === 'sop_buy') return Boolean(s.midGreen);
+      if (tab === 'power_green') return Boolean(s.midPowerGreen);
+      if (tab === 'wait_pullback') return midSig === 'overheated';
+      return true;
+    }
 
     const sig = s.kline.signalType;
     if (tab === 'sop_buy') {
@@ -518,20 +654,16 @@ function getFilteredStocks() {
     if (tab === 'power_green') {
       return Boolean(s.powerGreen) || ((s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b') && s.kline.engineStatus === 'ignited');
     }
-    if (tab === 'whale_lock') {
-      return s.whaleLock === 'heavy' || s.whaleLock === 'mild' || (s.trustStreak >= 3 && s.trust5dSharePct >= 1.0);
-    }
     if (tab === 'wait_pullback') {
       return sig === 'overheated';
-    }
-    if (tab === 'watchlist') {
-      return state.watchlist.includes(s.code) || heldCodes.has(s.code);
     }
     return true; // 'all'
   });
 
   if (tab === 'whale_lock') {
     list.sort((a, b) => (Math.max(b.trustTodaySharePct || 0, b.trust5dSharePct || 0) - Math.max(a.trustTodaySharePct || 0, a.trust5dSharePct || 0)) || (b.trustStreak - a.trustStreak));
+  } else if (isMid) {
+    list.sort((a, b) => (Number(Boolean(b.midPowerGreen)) - Number(Boolean(a.midPowerGreen))) || (Number(Boolean(b.midGreen)) - Number(Boolean(a.midGreen))) || ((b.revYoY || 0) - (a.revYoY || 0)));
   }
   return list;
 }
@@ -585,7 +717,13 @@ function renderList() {
     } else if (s.foreignStreak >= 2) {
       instBadges.push(`<span class="badge badge-inst">外資連買${s.foreignStreak}天</span>`);
     }
-    if (k.engineStatus === 'ignited') {
+    if (state.strategyHorizon === 'mid') {
+      if (s.revYoY !== null && s.revYoY >= 15) {
+        instBadges.push(`<span class="badge badge-engine">📈 營收+${s.revYoY.toFixed(0)}%</span>`);
+      } else if (s.dividendYield !== null && s.dividendYield >= 4) {
+        instBadges.push(`<span class="badge badge-fund-ok">💰 殖利率${s.dividendYield}%</span>`);
+      }
+    } else if (k.engineStatus === 'ignited') {
       instBadges.push(`<span class="badge badge-engine">🔥 雙引擎點火</span>`);
     }
 
@@ -664,8 +802,9 @@ function selectStock(s) {
   updateStarButton();
 
   // Sync Step 5 Calculator defaults first so we know suggested safe shares
+  const isMid = state.strategyHorizon === 'mid';
   el('c-entry').value = k.close;
-  el('c-stop').value = k.suggestedStopLoss;
+  el('c-stop').value = isMid ? (k.midStopLoss || k.suggestedStopLoss) : k.suggestedStopLoss;
   recalcRisk();
 
   // Render Giant Foolproof Traffic Light Box
@@ -725,12 +864,20 @@ function selectStock(s) {
     el('g2-sub').textContent = `${epsStr} ｜ 本益比：${peStr}`;
   }
 
-  // Gate 3: 20MA Signal (Plain Chinese)
-  el('g3-icon').textContent = k.ma20 ? `藍色月線 ${fmtNum(k.ma20)} 元` : '--';
-  el('g3-main').textContent = k.signalLabel;
-  el('g3-sub').textContent = k.bias20 !== null
-    ? `現在股價離藍色月線：${k.bias20 > 0 ? '高了 +' : '低了 '}${k.bias20}%`
-    : '尚無月線資料';
+  // Gate 3: 20MA (Short) or 60MA Life-Line (Mid) Signal (Plain Chinese)
+  if (isMid) {
+    el('g3-icon').textContent = k.ma60 ? `紫色生命線 ${fmtNum(k.ma60)} 元` : '--';
+    el('g3-main').textContent = k.midSignalLabel || '--';
+    el('g3-sub').textContent = k.bias60 !== null && k.bias60 !== undefined
+      ? `現在股價離 60 日生命線：${k.bias60 > 0 ? '高了 +' : '低了 '}${k.bias60}%`
+      : '尚無季線資料';
+  } else {
+    el('g3-icon').textContent = k.ma20 ? `藍色月線 ${fmtNum(k.ma20)} 元` : '--';
+    el('g3-main').textContent = k.signalLabel;
+    el('g3-sub').textContent = k.bias20 !== null
+      ? `現在股價離藍色月線：${k.bias20 > 0 ? '高了 +' : '低了 '}${k.bias20}%`
+      : '尚無月線資料';
+  }
 
   // Gate 4: KD + MACD Dual-Engine Ignition (Plain Chinese)
   el('g4-icon').textContent = k.engineStatus === 'ignited'
@@ -741,7 +888,7 @@ function selectStock(s) {
   el('g4-main').textContent = k.engineLabel || '⚡ 動力計算中';
   el('g4-sub').textContent = k.engineDetail || `KD(${k.kdK ?? '--'}/${k.kdD ?? '--'}) ｜ MACD柱(${k.macdOsc ?? '--'})`;
 
-  el('d-advice').innerHTML = `<strong>🧭 詳細看盤解讀：</strong>${k.signalAdvice}`;
+  el('d-advice').innerHTML = `<strong>🧭 ${isMid ? '中線大波段（抱2～6個月）' : '短波段（抱2～6週）'}看盤解讀：</strong>${isMid ? (k.midSignalAdvice || k.signalAdvice) : k.signalAdvice}`;
 
   // Populate 6-day institutional table
   const tbody = el('inst-tbody');
@@ -770,22 +917,22 @@ function selectStock(s) {
   renderKlineChart(s);
 }
 
-// Compute clear historical Buy ▲ / Sell ▼ markers along 20MA crossovers so beginners can SEE where to buy & sell!
-function computeChartSignals(bars, currentSignalType) {
+// Compute clear historical Buy ▲ / Sell ▼ markers along active reference MA (ma20 for short-swing, ma60 for mid-term)
+function computeChartSignals(bars, currentSignalType, maKey = 'ma20') {
   const markers = [];
-  let firstValidIdx = bars.findIndex(b => b.ma20 !== null && b.ma20 !== undefined);
+  let firstValidIdx = bars.findIndex(b => b[maKey] !== null && b[maKey] !== undefined);
   if (firstValidIdx < 0) return markers;
 
-  let inSwing = bars[firstValidIdx].close >= bars[firstValidIdx].ma20;
+  let inSwing = bars[firstValidIdx].close >= bars[firstValidIdx][maKey];
   let lastActionIdx = -5;
+  const breakBuf = maKey === 'ma60' ? 0.992 : 0.996;
 
   for (let i = Math.max(1, firstValidIdx); i < bars.length; i++) {
     const b = bars[i];
     const prev = bars[i - 1];
-    if (b.ma20 === null || prev.ma20 === null) continue;
+    if (b[maKey] === null || prev[maKey] === null) continue;
 
-    // Crossover UP above blue 20MA -> BUY marker
-    if (!inSwing && b.close > b.ma20 && prev.close <= prev.ma20) {
+    if (!inSwing && b.close > b[maKey] && prev.close <= prev[maKey]) {
       inSwing = true;
       if (i - lastActionIdx >= 2) {
         markers.push({
@@ -795,9 +942,7 @@ function computeChartSignals(bars, currentSignalType) {
         });
         lastActionIdx = i;
       }
-    }
-    // Breakdown DOWN below blue 20MA -> SELL marker (0.4% buffer or consecutive close below to avoid tiny 0.05% noise)
-    else if (inSwing && b.close < b.ma20 * 0.996 && prev.close >= prev.ma20 * 0.996) {
+    } else if (inSwing && b.close < b[maKey] * breakBuf && prev.close >= prev[maKey] * breakBuf) {
       inSwing = false;
       if (i - lastActionIdx >= 2) {
         markers.push({
@@ -810,7 +955,6 @@ function computeChartSignals(bars, currentSignalType) {
     }
   }
 
-  // If today is Buy Point B (pullback bounce near 20MA) and wasn't just marked on the last 2 bars, highlight today's buy point!
   const lastIdx = bars.length - 1;
   const hasRecentBuy = markers.some(m => m.type === 'buy' && lastIdx - m.idx <= 2);
   if ((currentSignalType === 'buy_a' || currentSignalType === 'buy_b') && !hasRecentBuy) {
@@ -832,8 +976,20 @@ function renderKlineChart(s) {
     return;
   }
 
-  // Compute historical buy/sell signals on full 45-day bars first so zooming never changes signals
-  const allMarkers = computeChartSignals(fullBars, s.kline.signalType);
+  const isMid = state.strategyHorizon === 'mid';
+  const activeMaKey = (isMid && s.kline.ma60 !== null) ? 'ma60' : 'ma20';
+  const activeSig = isMid ? s.kline.midSignalType : s.kline.signalType;
+
+  const guideBanner = el('chart-guide-banner');
+  if (guideBanner) {
+    guideBanner.innerHTML = isMid
+      ? `👉 <b>3 秒中線看圖法（抱 2～6 個月）：</b>只要盯緊那條粗的 <b style="color:#d8b4fe;">━━ 紫色生命線（60日季線）</b>！站在紫線上就算幾天小跌都不用怕被洗掉；跌破紫線出現 <b style="color:#86efac;">【賣▼】</b> 才下車！`
+      : `👉 <b>3 秒短波段看圖法（抱 2～6 週）：</b>只要看中間那條 <b style="color:#60a5fa;">━━ 藍色線（20日月線）</b> 就好！站上藍線出現 <b style="color:#fca5a5;">【買▲】</b> 才是買點；跌破藍線出現 <b style="color:#86efac;">【賣▼】</b> 就賣出！`;
+    guideBanner.style.background = isMid ? 'rgba(168,85,247,0.14)' : 'rgba(59,130,246,0.12)';
+  }
+
+  // Compute historical buy/sell signals on full 90-day bars first so zooming never changes signals
+  const allMarkers = computeChartSignals(fullBars, activeSig, activeMaKey);
   const zoomN = Math.min(state.chartZoomDays || 30, fullBars.length);
   const offset = fullBars.length - zoomN;
   const bars = fullBars.slice(offset);
@@ -857,18 +1013,19 @@ function renderKlineChart(s) {
     minP = Math.min(minP, b.low);
     maxP = Math.max(maxP, b.high);
     if (b.ma20 !== null) { minP = Math.min(minP, b.ma20); maxP = Math.max(maxP, b.ma20); }
+    if ((isMid || showExtra) && b.ma60 !== null) { minP = Math.min(minP, b.ma60); maxP = Math.max(maxP, b.ma60); }
     if (showExtra && b.ma5 !== null) { minP = Math.min(minP, b.ma5); maxP = Math.max(maxP, b.ma5); }
-    if (showExtra && b.ma60 !== null) { minP = Math.min(minP, b.ma60); maxP = Math.max(maxP, b.ma60); }
     maxV = Math.max(maxV, b.volumeLots);
   });
 
   // Include stop/target/trailing lines in Y-axis range so beginners can visually see them on the chart!
   const heldTrail = held ? evaluatePositionClient(held, s) : null;
-  const stopLineVal = heldTrail
-    ? heldTrail.effectiveStop
+  const defaultStop = isMid
+    ? (s.kline.close >= (s.kline.ma60 || 0) ? s.kline.midStopLoss : null)
     : (s.kline.close >= (s.kline.ma20 || 0) ? s.kline.suggestedStopLoss : null);
+  const stopLineVal = heldTrail ? heldTrail.effectiveStop : defaultStop;
   const isTrailingLine = heldTrail && heldTrail.trailingMode !== 'none' && heldTrail.effectiveStop > heldTrail.baseStop;
-  const targetLineVal = held?.targetPrice > 0 ? held.targetPrice : ((s.kline.signalType === 'buy_a' || s.kline.signalType === 'buy_b') ? tl.targetPrice : null);
+  const targetLineVal = held?.targetPrice > 0 ? held.targetPrice : ((activeSig === 'buy_a' || activeSig === 'buy_b') ? tl.targetPrice : null);
   const buyCostVal = held?.buyPrice > 0 ? held.buyPrice : null;
 
   if (stopLineVal) minP = Math.min(minP, stopLineVal * 0.992);
@@ -1014,9 +1171,9 @@ function renderKlineChart(s) {
     ${gridHtml}
     ${refLinesHtml}
     ${candlesHtml}
-    ${showExtra ? buildMALine('ma60', '#a855f7', 2.0) : ''}
-    ${buildMALine('ma20', '#3b82f6', 3.4)}
-    ${showExtra ? buildMALine('ma5', '#f59e0b', 1.9) : ''}
+    ${isMid ? buildMALine('ma20', '#3b82f6', 1.7) : (showExtra ? buildMALine('ma60', '#a855f7', 2.0) : '')}
+    ${isMid ? buildMALine('ma60', '#a855f7', 3.6) : buildMALine('ma20', '#3b82f6', 3.4)}
+    ${showExtra ? buildMALine('ma5', '#f59e0b', 1.8) : ''}
     ${markersHtml}
     <line x1="${xLeft}" y1="${sepY}" x2="${xRight}" y2="${sepY}" stroke="#334155" stroke-width="1" />
     <text x="${xLeft - 6}" y="${vTop + 12}" text-anchor="end" font-size="${fontAxis - 1}" fill="#94a3b8">量(張)</text>
@@ -1032,9 +1189,11 @@ function renderKlineChart(s) {
   const showBarInfo = (b) => {
     const isRed = b.close >= b.open;
     const cHex = isRed ? '#fca5a5' : '#86efac';
-    const aboveStr = b.ma20 ? (b.close >= b.ma20 ? '（藍線上✅）' : '（藍線下❄️）') : '';
     const kdStr = b.k !== undefined ? ` ｜ KD <b>${b.k}/${b.d}</b>` : '';
-    readout.innerHTML = `📅 <b>${b.date}</b> ｜ 收盤 <span style="color:${cHex}"><b>${b.close} 元</b></span>（高 ${b.high} / 低 ${b.low}）｜ <span style="color:#60a5fa">藍線 <b>${b.ma20 ?? '--'}</b> ${aboveStr}</span>${kdStr} ｜ 量 <b>${fmtInt(b.volumeLots)} 張</b>`;
+    const maInfo = isMid
+      ? `<span style="color:#d8b4fe">紫線(60日) <b>${b.ma60 ?? '--'}</b></span>`
+      : `<span style="color:#60a5fa">藍線(20日) <b>${b.ma20 ?? '--'}</b></span>`;
+    readout.innerHTML = `📅 <b>${b.date}</b> ｜ 收盤 <span style="color:${cHex}"><b>${b.close} 元</b></span>（高 ${b.high} / 低 ${b.low}）｜ ${maInfo}${kdStr} ｜ 量 <b>${fmtInt(b.volumeLots)} 張</b>`;
   };
 
   showBarInfo(bars[bars.length - 1]);
@@ -1140,12 +1299,14 @@ function openSimDrawer() {
     el('sim-shares').value = held.shares;
     el('sim-stop').value = held.stopPrice;
     el('sim-target').value = held.targetPrice;
+    el('sim-horizon').value = held.horizon === 'mid' ? 'mid' : 'short';
     el('sim-is-paper').checked = held.isSim !== false;
   } else {
     el('sim-buy').value = s.kline.close;
     el('sim-shares').value = state.lastSuggestedShares || 100;
     el('sim-stop').value = tl.stopPrice;
     el('sim-target').value = tl.targetPrice;
+    el('sim-horizon').value = state.strategyHorizon;
     el('sim-is-paper').checked = true;
   }
   drawer.classList.add('open');
@@ -1163,6 +1324,7 @@ async function saveSimPosition() {
     shares: Math.max(1, Math.round(Number(el('sim-shares').value) || 100)),
     stopPrice: Number(el('sim-stop').value) || s.kline.suggestedStopLoss,
     targetPrice: Number(el('sim-target').value) || +(s.kline.close * 1.08).toFixed(2),
+    horizon: el('sim-horizon').value === 'mid' ? 'mid' : 'short',
     buyDate: new Date().toISOString().slice(0, 10),
     isSim: el('sim-is-paper').checked
   };
@@ -1293,6 +1455,47 @@ function init() {
   const savedRisk = localStorage.getItem('tw_screener_risk_pct');
   if (savedCap) el('c-capital').value = savedCap;
   if (savedRisk) el('c-risk-pct').value = savedRisk;
+
+  // Short-Swing vs Mid-Term Horizon Switch
+  const syncHorizonUI = () => {
+    document.querySelectorAll('.horizon-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-horizon') === state.strategyHorizon);
+    });
+    const heading = el('list-heading');
+    if (heading) {
+      heading.textContent = state.strategyHorizon === 'mid'
+        ? '🐢 中線大波段清單（守60日季線）'
+        : '🏃 短波段清單（守20日月線）';
+    }
+    document.querySelectorAll('.zoom-pill[data-zoom]').forEach(btn => {
+      const z = Number(btn.getAttribute('data-zoom'));
+      btn.classList.toggle('active', z === state.chartZoomDays);
+    });
+  };
+
+  document.querySelectorAll('.horizon-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const nextH = btn.getAttribute('data-horizon') === 'mid' ? 'mid' : 'short';
+      if (state.strategyHorizon === nextH) return;
+      state.strategyHorizon = nextH;
+      localStorage.setItem('tw_screener_horizon', nextH);
+      state.chartZoomDays = nextH === 'mid' ? 90 : (window.innerWidth < 680 ? 20 : 30);
+      syncHorizonUI();
+      renderList();
+      if (state.selectedStock) selectStock(state.selectedStock);
+    });
+  });
+
+  // When changing sim-horizon inside drawer on a new position, auto-fill matching stop & target!
+  el('sim-horizon').addEventListener('change', () => {
+    const s = state.selectedStock;
+    if (!s || !s.kline) return;
+    const tlMode = getTrafficLight(s, el('sim-horizon').value);
+    if (tlMode.stopPrice) el('sim-stop').value = tlMode.stopPrice;
+    if (tlMode.targetPrice) el('sim-target').value = tlMode.targetPrice;
+  });
+
+  syncHorizonUI();
 
   document.querySelectorAll('.tab-pill').forEach(btn => {
     btn.addEventListener('click', () => {

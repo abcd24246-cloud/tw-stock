@@ -373,10 +373,10 @@ export async function fetchMarketWeather(forceRefresh = false) {
   return weather;
 }
 
-// Fetch 6-month daily K-line from Yahoo Finance and compute 5/10/20/60MA + KD(9,3,3) + MACD(12,26,9) + Signal
+// Fetch 9-month daily K-line from Yahoo Finance and compute 5/10/20/60MA + KD(9,3,3) + MACD(12,26,9) + Short/Mid Signals
 export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `kline_v2_${code}_${todayCompact}`;
+  const cacheKey = `kline_v3_${code}_${todayCompact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
     if (cached) return cached;
@@ -386,7 +386,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   let result = null;
   for (const sfx of suffixes) {
     try {
-      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=6mo&interval=1d`, 9000);
+      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=9mo&interval=1d`, 9000);
       const r = json?.chart?.result?.[0];
       if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 5) {
         result = r;
@@ -558,6 +558,49 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     }
   }
 
+  // Classify 60MA Mid-Term Signal (一條季線/生命線中長波段買賣點：抱 2～6 個月)
+  const ma60 = last.ma60;
+  const bias60 = ma60 ? +(((last.close - ma60) / ma60) * 100).toFixed(2) : null;
+  const ma60Ref5 = bars[bars.length - 6]?.ma60 ?? prev.ma60 ?? ma60;
+  const ma60Slope = (ma60 && ma60Ref5) ? +(((ma60 - ma60Ref5) / ma60Ref5) * 100).toFixed(2) : 0;
+
+  let midSignalType = 'unknown';
+  let midSignalLabel = '季線資料不足';
+  let midSignalAdvice = '上市未滿一季，尚無 60 日生命線資料。';
+  let midStopLoss = +(last.close * 0.92).toFixed(2);
+
+  if (ma60 !== null) {
+    const rawMidStop = +(ma60 * 0.975).toFixed(2);
+    midStopLoss = last.close > ma60
+      ? Math.max(rawMidStop, +(last.close * 0.90).toFixed(2))
+      : +(last.close * 0.93).toFixed(2);
+
+    const crossed60Recently = (prev.ma60 && prev.close <= prev.ma60 * 1.008) || (prev2.ma60 && prev2.close < prev2.ma60);
+    const pullbackTo20InMidBull = ma60Slope > 0 && bias60 <= 13 && ma20 !== null && last.close >= ma20 && bias20 !== null && bias20 <= 3.8;
+
+    if (last.close < ma60) {
+      midSignalType = 'below';
+      midSignalLabel = '❄️ 跌破生命線（中線不買）';
+      midSignalAdvice = `股價(${last.close})跌在紫色季線/生命線(${ma60})下方 ${bias60}%，代表過去一季買進的人平均套牢中，中線波段務必避開！`;
+    } else if (bias60 > 18) {
+      midSignalType = 'overheated';
+      midSignalLabel = '⚠️ 離季線較遠（等拉回布局）';
+      midSignalAdvice = `股價高出紫色生命線(${ma60})達 +${bias60}%！中線已漲一大段，空手建議等拉回靠近月線或季線再上車；有貨者沒破生命線可續抱。`;
+    } else if (crossed60Recently && bias60 <= 9 && (last.close >= last.open || change > 0) && ma60Slope >= -0.8) {
+      midSignalType = 'buy_a';
+      midSignalLabel = '🐢 中線買點 A：剛站上生命線';
+      midSignalAdvice = `股價剛突破紫色60日生命線(${ma60})！中期大趨勢由弱轉強，防守線設在 ${midStopLoss} 元，適合不想天天看盤的中線布局。`;
+    } else if ((bias60 <= 7.5 && ma60Slope >= -0.35) || pullbackTo20InMidBull) {
+      midSignalType = 'buy_b';
+      midSignalLabel = pullbackTo20InMidBull ? '🎯 中線買點 B：季線向上回測有撐' : '🎯 中線買點 B：靠近紫色生命線';
+      midSignalAdvice = `紫色生命線(${ma60})穩健支撐中（目前高出季線 +${bias60}%），離中線防守價(${midStopLoss} 元)很近，屬於低風險、適合抱幾個月的好位置！`;
+    } else {
+      midSignalType = 'hold';
+      midSignalLabel = '✅ 生命線上續抱（中線順風）';
+      midSignalAdvice = `穩穩站在紫色生命線(${ma60})上方 +${bias60}%，中線多頭趨勢健康！已持有者不必被幾天小跌嚇跑，沒跌破季線前可安心抱大波段。`;
+    }
+  }
+
   const payload = {
     code,
     lastDate: last.date,
@@ -576,17 +619,24 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     ma60: last.ma60,
     kdK: last.k,
     kdD: last.d,
+    macdDif: last.dif,
     macdOsc: last.osc,
     engineStatus,
     engineLabel,
     engineDetail,
     bias20,
     ma20Slope,
+    bias60,
+    ma60Slope,
     signalType,
     signalLabel,
     signalAdvice,
     suggestedStopLoss,
-    bars: bars.slice(-45) // Last 45 trading days (~2 months) for clean interactive chart
+    midSignalType,
+    midSignalLabel,
+    midSignalAdvice,
+    midStopLoss,
+    bars: bars.slice(-90) // Last 90 trading days (~4.5 months) for both short 20-30d & mid-term 90d charts
   };
 
   await writeJsonCache(cacheKey, payload);
@@ -697,13 +747,30 @@ function enrichStockStrategyMetrics(s) {
   const gate3Buy = sig === 'buy_a' || sig === 'buy_b';
   s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
   s.powerGreen = s.all3GatesPass && k.engineStatus === 'ignited';
+
+  // Mid-Term (2~6 months, 60MA + Fundamental Growth + MACD Medium Trend) metrics
+  const midSig = k.midSignalType;
+  const midBuy = midSig === 'buy_a' || midSig === 'buy_b';
+  const strongGrowth = isETF
+    || (s.revYoY !== null && s.revYoY >= 12)
+    || (s.pe !== null && s.pe > 0 && s.pe <= 25 && (s.revYoY || 0) > 0)
+    || (s.dividendYield !== null && s.dividendYield >= 3.8 && (s.revYoY || 0) > 0);
+  const midMacdBull = (k.macdDif !== undefined && k.macdDif > 0) || (k.macdOsc !== undefined && k.macdOsc > 0);
+
+  s.midFundStrong = gate2Pass && strongGrowth;
+  s.midTrendBull = midMacdBull && (k.ma60Slope ?? 0) >= -0.35;
+  s.midGreen = gate2Pass && midBuy && (gate1Pass || s.midFundStrong);
+  s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
   return s;
 }
 
-// Shared Trailing-Stop (移動停利：賺錢自動墊高保底線) evaluator for Server & LINE Bot
+// Shared Trailing-Stop (移動停利：支援 🏃短波段 與 🐢中線大波段 兩種寬度) evaluator
 export function evaluatePositionTrailing(p, stock) {
+  const isMid = p.horizon === 'mid';
   const cur = stock?.kline?.close ?? p.buyPrice;
   const ma20 = stock?.kline?.ma20 ?? null;
+  const ma60 = stock?.kline?.ma60 ?? null;
+  const guideMa = isMid ? (ma60 ?? ma20) : ma20;
   const bars = stock?.kline?.bars || [];
   const buyDate = p.buyDate || '2000-01-01';
 
@@ -715,8 +782,8 @@ export function evaluatePositionTrailing(p, stock) {
   }
 
   const buyPrice = Number(p.buyPrice) || cur;
-  const baseStop = Number(p.stopPrice) || +(buyPrice * 0.95).toFixed(2);
-  const targetPrice = Number(p.targetPrice) || +(buyPrice * 1.1).toFixed(2);
+  const baseStop = Number(p.stopPrice) || +(buyPrice * (isMid ? 0.92 : 0.95)).toFixed(2);
+  const targetPrice = Number(p.targetPrice) || +(buyPrice * (isMid ? 1.2 : 1.1)).toFixed(2);
   const peakGainPct = buyPrice > 0 ? ((peakPrice - buyPrice) / buyPrice) * 100 : 0;
   const pnlPct = buyPrice > 0 ? ((cur - buyPrice) / buyPrice) * 100 : 0;
 
@@ -724,32 +791,36 @@ export function evaluatePositionTrailing(p, stock) {
   let effectiveStop = baseStop;
   let trailingNote = '';
 
-  if (peakGainPct >= 15) {
-    // Big winner (+15% or more): lock in max(7% below peak, 55% of peak profit)
-    const pull7 = +(peakPrice * 0.93).toFixed(2);
-    const lock55 = +(buyPrice + (peakPrice - buyPrice) * 0.55).toFixed(2);
-    const raised = Math.max(baseStop, pull7, lock55);
+  const trailTriggerPct = isMid ? 22 : 15;
+  const breakEvenTriggerPct = isMid ? 12 : 8;
+  const pullRatio = isMid ? 0.89 : 0.93; // Mid-term allows 11% wave breathing room; short-term 7%
+  const lockRatio = isMid ? 0.50 : 0.55;
+
+  if (peakGainPct >= trailTriggerPct) {
+    const pullStop = +(peakPrice * pullRatio).toFixed(2);
+    const lockStop = +(buyPrice + (peakPrice - buyPrice) * lockRatio).toFixed(2);
+    const maFloor = (isMid && ma60) ? +(ma60 * 0.98).toFixed(2) : 0;
+    const raised = Math.max(baseStop, pullStop, lockStop, maFloor <= cur ? maFloor : 0);
     if (raised > baseStop) {
       trailingMode = 'trailing';
       effectiveStop = raised;
       const lockedPct = (((effectiveStop - buyPrice) / buyPrice) * 100).toFixed(1);
-      trailingNote = `🎢 移動停利已啟動！最高漲到 ${peakPrice} 元，保底線已自動墊高到 ${effectiveStop} 元（至少鎖住 +${lockedPct}% 獲利）`;
+      trailingNote = `🎢 ${isMid ? '中線' : ''}移動停利已啟動！最高漲到 ${peakPrice} 元，保底線自動墊高到 ${effectiveStop} 元（鎖住 +${lockedPct}% 獲利）`;
     }
-  } else if (peakGainPct >= 8) {
-    // Mild winner (+8%~15%): raise stop to breakeven +1.2% so winner never turns into a loss!
-    const breakevenPlus = +(buyPrice * 1.012).toFixed(2);
+  } else if (peakGainPct >= breakEvenTriggerPct) {
+    const breakevenPlus = +(buyPrice * (isMid ? 1.018 : 1.012)).toFixed(2);
     if (breakevenPlus > baseStop) {
       trailingMode = 'breakeven';
       effectiveStop = breakevenPlus;
-      trailingNote = `🛡️ 保本鎖利已啟動！曾漲到 ${peakPrice} 元，防守線已自動墊高到成本之上（${effectiveStop} 元），這筆不怕賠錢了！`;
+      trailingNote = `🛡️ 保本鎖利已啟動！曾漲到 ${peakPrice} 元，防守線已墊高到成本之上（${effectiveStop} 元）`;
     }
   }
 
   let alertType = 'safe_hold';
   if (effectiveStop > 0 && cur <= effectiveStop) {
     alertType = trailingMode !== 'none' && effectiveStop > buyPrice ? 'trailing_take_profit' : 'stop_loss';
-  } else if (ma20 !== null && cur < ma20 && trailingMode === 'none') {
-    alertType = 'below_ma20';
+  } else if (guideMa !== null && cur < guideMa && trailingMode === 'none') {
+    alertType = 'below_ma';
   } else if (trailingMode === 'trailing') {
     alertType = 'trailing_riding';
   } else if (targetPrice > 0 && cur >= targetPrice) {
@@ -757,8 +828,11 @@ export function evaluatePositionTrailing(p, stock) {
   }
 
   return {
+    isMid,
     cur,
     ma20,
+    ma60,
+    guideMa,
     peakPrice,
     peakGainPct,
     pnlPct,

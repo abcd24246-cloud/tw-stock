@@ -60,8 +60,19 @@
   <main class="layout">
     <!-- Left Column: Foolproof Traffic-Light List -->
     <section class="card">
+      <div class="horizon-switch">
+        <button id="btn-mode-short" class="horizon-btn active" data-horizon="short" type="button">
+          <span class="hb-title">🏃 短波段模式</span>
+          <span class="hb-sub">看藍色月線 · 抱 2～6 週</span>
+        </button>
+        <button id="btn-mode-mid" class="horizon-btn" data-horizon="mid" type="button">
+          <span class="hb-title">🐢 中線大波段</span>
+          <span class="hb-sub">看紫色生命線 · 抱 2～6 個月</span>
+        </button>
+      </div>
+
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong style="font-size:0.98rem;">📋 傻瓜選股清單（點股票看買賣價）</strong>
+        <strong id="list-heading" style="font-size:0.98rem;">📋 傻瓜選股清單（點股票看買賣價）</strong>
         <span id="list-count" style="font-size:0.8rem; color:var(--muted);">載入中...</span>
       </div>
 
@@ -156,6 +167,13 @@
                 <label>🎯 漲到幾元提醒我賺錢賣</label>
                 <input id="sim-target" type="number" step="0.5" />
               </div>
+              <div class="field" style="grid-column: 1 / -1;">
+                <label>🧭 這檔你想抱多久？（決定管家什麼時候才提醒你賣）</label>
+                <select id="sim-horizon" style="width:100%; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:8px 10px; border-radius:7px; font-size:0.88rem;">
+                  <option value="short">🏃 短波段（抱 2～6 週：跌破藍色月線附近就提醒下車）</option>
+                  <option value="mid">🐢 中線大波段（抱 2～6 個月：守紫色 60 日生命線，不被幾天小跌洗掉）</option>
+                </select>
+              </div>
             </div>
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px;">
               <label style="font-size:0.82rem; color:#cbd5e1; cursor:pointer; display:flex; align-items:center; gap:6px;">
@@ -210,16 +228,17 @@
           <div class="chart-controls">
             <button data-zoom="20" class="zoom-pill">🔍 特大(20天)</button>
             <button data-zoom="30" class="zoom-pill active">🔎 大圖(30天)</button>
-            <button data-zoom="45" class="zoom-pill">📅 全景(45天)</button>
+            <button data-zoom="45" class="zoom-pill">📅 雙月(45天)</button>
+            <button data-zoom="90" class="zoom-pill">🗓️ 半年中線(90天)</button>
             <button id="btn-tall-chart" class="zoom-pill">⛶ 加高圖表</button>
             <label style="font-size:0.8rem; color:var(--muted); cursor:pointer; display:flex; align-items:center; gap:4px; margin-left:4px;">
               <input id="chk-extra-ma" type="checkbox" />
-              <span><b style="color:#f59e0b;">5日</b>/<b style="color:#a855f7;">60日線</b></span>
+              <span>輔助均線</span>
             </label>
           </div>
         </div>
 
-        <div style="font-size:0.82rem; background:rgba(59,130,246,0.12); border-radius:7px; padding:7px 11px; margin-bottom:8px; color:#dbeafe;">
+        <div id="chart-guide-banner" style="font-size:0.82rem; background:rgba(59,130,246,0.12); border-radius:7px; padding:7px 11px; margin-bottom:8px; color:#dbeafe;">
           👉 <b>3 秒無腦看圖法：</b>只要看中間那條 <b style="color:#60a5fa;">━━ 藍色線（月線）</b> 就好！股價站上藍線出現 <b style="color:#fca5a5;">【買▲】</b> 才是買點；跌到藍線下面出現 <b style="color:#86efac;">【賣▼】</b> 就賣出！
         </div>
 

@@ -186,6 +186,9 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
         : '大戶無明顯連買';
 
   const engineLine = `🚀 引擎：${k.engineLabel || '動力正常'} (KD ${k.kdK ?? '--'}/${k.kdD ?? '--'})`;
+  const midLine = k.ma60
+    ? `🐢 中線(60日生命線 ${fmtNum(k.ma60)} 元)：${k.midSignalLabel || '--'}`
+    : '';
   const weatherWarn = marketWeather?.status === 'storm'
     ? `\n⛈️ 大盤颱風警報中：目前整個股市偏弱，想買請減半資金或先模擬練習！`
     : '';
@@ -199,7 +202,8 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
     `━━━━━━━━━━━━━━`,
     `💡 大戶：${instNote}`,
     `${engineLine}`,
-    `📏 藍線(月線)：${fmtNum(k.ma20)} 元`,
+    `🏃 短波段藍線(月線)：${fmtNum(k.ma20)} 元`,
+    ...(midLine ? [midLine] : []),
     `📈 看大圖表：${getAppUrl()}`
   ].join('\n');
 }
@@ -237,16 +241,18 @@ export async function buildDailyReportText(universe, positionsInput = null) {
         alertTitle = `💰 移動停利收割警報！自高點 ${fmtNum(trail.peakPrice)} 拉回跌破保底線 ${fmtNum(trail.effectiveStop)}，建議獲利入袋！`;
       } else if (trail.alertType === 'stop_loss') {
         alertTitle = `🚨 賣出警報！已跌破保命價 ${fmtNum(trail.effectiveStop)}`;
-      } else if (trail.alertType === 'below_ma20') {
-        alertTitle = `⚠️ 警戒！跌破藍線 ${fmtNum(trail.ma20)}，留意停損 ${fmtNum(trail.effectiveStop)}`;
+      } else if (trail.alertType === 'below_ma' || trail.alertType === 'below_ma20') {
+        const lineName = trail.isMid ? '紫色生命線(季線)' : '藍線(月線)';
+        alertTitle = `⚠️ 警戒！跌破${lineName} ${fmtNum(trail.guideMa)}，留意停損 ${fmtNum(trail.effectiveStop)}`;
       } else if (trail.alertType === 'trailing_riding') {
-        alertTitle = `🎢 移動停利護航中！保底獲利線已自動墊高至 ${fmtNum(trail.effectiveStop)} 元，沒破繼續賺大波段！`;
+        alertTitle = `🎢 ${trail.isMid ? '中線' : ''}移動停利護航中！保底獲利線已自動墊高至 ${fmtNum(trail.effectiveStop)} 元，沒破繼續賺大波段！`;
       } else if (trail.alertType === 'target_hit') {
         alertTitle = `🎉 恭喜達標 ${fmtNum(trail.targetPrice)}！（可先收割一半，保底線已墊高至 ${fmtNum(trail.effectiveStop)}）`;
       }
 
+      const modeBadge = `${trail.isMid ? '🐢中線' : '🏃短波段'}${p.isSim ? '·模擬' : ''}`;
       lines.push(
-        `• ${p.code} ${s?.name || p.name}${p.isSim ? '(模擬)' : ''}\n` +
+        `• ${p.code} ${s?.name || p.name} [${modeBadge}]\n` +
         `  ${alertTitle}\n` +
         `  買價 ${fmtNum(p.buyPrice)} ➔ 現價 ${fmtNum(cur)} (${pSign}${trail.pnlPct.toFixed(1)}%)`
       );
@@ -339,6 +345,39 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
+      if (['中線', '季線', '長波段'].includes(text)) {
+        const universe = await buildScreenerData(false);
+        const midList = universe.stocks
+          .filter(s => s.midGreen && s.kline?.ma60)
+          .sort((a, b) => (Number(Boolean(b.midPowerGreen)) - Number(Boolean(a.midPowerGreen))) || (b.totalRankScore - a.totalRankScore))
+          .slice(0, 6);
+        const msgLines = [
+          `🐢【中線大波段】季線生命線精選`,
+          `（適合抱 2～6 個月，不每天盯盤）`,
+          `${universe.marketWeather?.headline || ''}`,
+          `━━━━━━━━━━━━━━`
+        ];
+        if (midList.length === 0) {
+          msgLines.push(`今天剛好沒有符合「靠近60日生命線＋業績成長」的中線好買點，耐心等待最安全！`);
+        } else {
+          for (const s of midList) {
+            const k = s.kline;
+            const stopP = k.midStopLoss;
+            const targetP = +(k.close + Math.max(k.close - stopP, k.close * 0.05) * 2.5).toFixed(2);
+            const tag = s.midPowerGreen ? '⭐強力中線 ' : '🐢 ';
+            const revStr = s.revYoY !== null ? `營收+${s.revYoY.toFixed(0)}%` : 'ETF';
+            msgLines.push(
+              `• ${tag}${s.code} ${s.name}（現價 ${fmtNum(k.close)}）\n` +
+              `  [${revStr} ｜ 季線 ${fmtNum(k.ma60)}]\n` +
+              `  🛑破 ${fmtNum(stopP)} 賣 ／ 🎯大波段 ${fmtNum(targetP)}`
+            );
+          }
+        }
+        msgLines.push(`━━━━━━━━━━━━━━\n👉 打開網頁切換「🐢中線模式」看半年圖：\n${getAppUrl()}`);
+        await sendLineReply(ev.replyToken, msgLines.join('\n'));
+        continue;
+      }
+
       if (['選股', '綠燈', '日報', '推薦'].includes(text)) {
         const universe = await buildScreenerData(false);
         const report = await buildDailyReportText(universe);
@@ -358,18 +397,23 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
-      // Quick add position from LINE chat: e.g. "買 2330 1050" or "買 2330"
-      const buyMatch = text.match(/^買\s*([0-9A-Za-z]{4,6})(?:\s+([0-9.]+))?/);
+      // Quick add position from LINE chat: e.g. "買 2330 1050" or "中線買 2330 1050"
+      const buyMatch = text.match(/^(中線)?買\s*([0-9A-Za-z]{4,6})(?:\s+([0-9.]+))?/);
       if (buyMatch) {
-        const code = buyMatch[1].toUpperCase();
+        const isMidBuy = Boolean(buyMatch[1]);
+        const code = buyMatch[2].toUpperCase();
         const stock = await getSingleStockDetail(code);
         if (!stock || !stock.kline) {
           await sendLineReply(ev.replyToken, `找不到股號「${code}」，請確認股號是否正確喔！`);
           continue;
         }
-        const buyPrice = buyMatch[2] ? Number(buyMatch[2]) : stock.kline.close;
-        const stopPrice = stock.kline.suggestedStopLoss || +(buyPrice * 0.95).toFixed(2);
-        const targetPrice = +(buyPrice + Math.max(buyPrice - stopPrice, buyPrice * 0.03) * 2).toFixed(2);
+        const buyPrice = buyMatch[3] ? Number(buyMatch[3]) : stock.kline.close;
+        const stopPrice = isMidBuy
+          ? (stock.kline.midStopLoss || +(buyPrice * 0.92).toFixed(2))
+          : (stock.kline.suggestedStopLoss || +(buyPrice * 0.95).toFixed(2));
+        const mult = isMidBuy ? 2.5 : 2;
+        const minGap = buyPrice * (isMidBuy ? 0.05 : 0.03);
+        const targetPrice = +(buyPrice + Math.max(buyPrice - stopPrice, minGap) * mult).toFixed(2);
         const list = await getPositions();
         const entry = {
           code: stock.code,
@@ -379,6 +423,7 @@ export async function handleLineWebhookEvents(events = []) {
           shares: 100,
           stopPrice,
           targetPrice,
+          horizon: isMidBuy ? 'mid' : 'short',
           buyDate: new Date().toISOString().slice(0, 10),
           isSim: true
         };
@@ -389,10 +434,10 @@ export async function handleLineWebhookEvents(events = []) {
 
         await sendLineReply(
           ev.replyToken,
-          `✅ 已幫你把【${stock.code} ${stock.name}】加入賣出提醒管家！\n` +
+          `✅ 已幫你把【${stock.code} ${stock.name}】以「${isMidBuy ? '🐢中線大波段' : '🏃短波段'}」加入管家！\n` +
           `📥 登記買價：${fmtNum(buyPrice)} 元\n` +
           `🛑 跌破認賠價：${fmtNum(stopPrice)} 元\n` +
-          `🎯 賺錢收割價：${fmtNum(targetPrice)} 元\n\n` +
+          `🎯 波段目標價：${fmtNum(targetPrice)} 元\n\n` +
           `（若想移除請輸入：賣 ${stock.code}）`
         );
         continue;
@@ -424,7 +469,7 @@ export async function handleLineWebhookEvents(events = []) {
 
       await sendLineReply(
         ev.replyToken,
-        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號或股名（如：2330、鴻海、0050）\n• 「選股」看今日⭐強力綠燈股\n• 「天氣」看今日台股大盤天氣\n• 「持股」看你的移動停利提醒`
+        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號或股名（如：2330、鴻海、0050）\n• 「選股」看今日🏃短波段綠燈股\n• 「中線」看今日🐢中線大波段綠燈股\n• 「天氣」看今日台股大盤天氣\n• 「持股」看你的移動停利提醒`
       );
     }
   }
