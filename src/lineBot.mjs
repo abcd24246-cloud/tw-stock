@@ -33,6 +33,24 @@ function fmtInt(n) {
   return Math.round(Number(n)).toLocaleString('zh-TW');
 }
 
+async function readLocalLineMeta() {
+  try {
+    const raw = await fs.readFile(LINE_USER_CACHE, 'utf8');
+    return JSON.parse(raw) || {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeLocalLineMeta(patch) {
+  try {
+    const cur = await readLocalLineMeta();
+    const next = { ...cur, ...patch, updatedAt: new Date().toISOString() };
+    await fs.mkdir(path.dirname(LINE_USER_CACHE), { recursive: true });
+    await fs.writeFile(LINE_USER_CACHE, JSON.stringify(next, null, 2), 'utf8');
+  } catch {}
+}
+
 async function getSavedUserId() {
   if (process.env.LINE_USER_ID && process.env.LINE_USER_ID.trim()) {
     return process.env.LINE_USER_ID.trim();
@@ -41,27 +59,46 @@ async function getSavedUserId() {
     const cloud = await readCloudMemory(false);
     if (cloud?.lineUserId) return cloud.lineUserId;
   }
-  try {
-    const raw = await fs.readFile(LINE_USER_CACHE, 'utf8');
-    const obj = JSON.parse(raw);
-    return obj?.userId || '';
-  } catch {
-    return '';
-  }
+  const meta = await readLocalLineMeta();
+  return meta?.userId || '';
 }
 
 async function rememberUserId(userId) {
   if (!userId) return;
-  try {
-    await fs.mkdir(path.dirname(LINE_USER_CACHE), { recursive: true });
-    await fs.writeFile(LINE_USER_CACHE, JSON.stringify({ userId, updatedAt: new Date().toISOString() }), 'utf8');
-  } catch {}
+  await writeLocalLineMeta({ userId });
   if (isCloudMemoryConfigured()) {
     const cloud = await readCloudMemory(false);
     if (cloud?.lineUserId !== userId) {
       await writeCloudMemory({ lineUserId: userId });
     }
   }
+}
+
+export async function getSavedLineBudget() {
+  if (isCloudMemoryConfigured()) {
+    const cloud = await readCloudMemory(false);
+    if (Number(cloud?.lineSingleBudget) > 0) return Number(cloud.lineSingleBudget);
+  }
+  const meta = await readLocalLineMeta();
+  return Number(meta?.lineSingleBudget) > 0 ? Number(meta.lineSingleBudget) : 0;
+}
+
+export async function rememberLineBudget(amount) {
+  const clean = Math.round(Number(amount) || 0);
+  if (clean <= 0) return 0;
+  await writeLocalLineMeta({ lineSingleBudget: clean });
+  if (isCloudMemoryConfigured()) {
+    await writeCloudMemory({ lineSingleBudget: clean });
+  }
+  return clean;
+}
+
+function parseBudgetArg(rawStr) {
+  if (!rawStr) return 0;
+  const cleaned = String(rawStr).replace(/[,，元$\s]/g, '').trim();
+  if (!/^\d+(\.\d+)?$/.test(cleaned)) return 0;
+  const val = Math.round(Number(cleaned));
+  return val >= 500 ? val : 0;
 }
 
 export async function getLineStatus() {
@@ -133,7 +170,7 @@ function getAppUrl() {
   return (process.env.RENDER_EXTERNAL_URL || 'https://tw-stock-fygn.onrender.com').replace(/\/$/, '');
 }
 
-export function formatSingleStockLineMsg(s, marketWeather = null) {
+export function formatSingleStockLineMsg(s, marketWeather = null, singleBudget = 0) {
   const k = s.kline;
   if (!k || k.ma20 === null) {
     return `📊 ${s.code} ${s.name}\n目前收盤：${k?.close ?? '--'} 元\n🟡 上市時間較短尚無月線資料，建議先觀望。`;
@@ -149,12 +186,16 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   const targetPrice = +(k.close + riskGap * 2).toFixed(2);
   const sign = k.change > 0 ? '+' : '';
   const undercutPass = Boolean(s.undercutEntryPass || (s.undercutReversal && k.ma20 !== null && k.close >= k.ma20 * 0.97 && !k.climaxExcluded));
-  const sz = calculateSuggestedPosition(k.close, stopPrice);
-  const posLine = sz.valid
-    ? (sz.shares > 0
-      ? `📦 建議買進：${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)｜停損虧 -${fmtInt(sz.estLossAmt)} 元`
-      : `📦 建議買進：0 股 (單筆風險或資金上限不足)`)
-    : `📦 建議買進：無效停損`;
+
+  let posLine = `💡 試算股數：可輸入「${s.code} 20000」指定單筆預算自動記憶！`;
+  if (Number(singleBudget) > 0) {
+    const sz = calculateSuggestedPosition(k.close, stopPrice, { mode: 'single', amount: singleBudget });
+    posLine = sz.valid
+      ? (sz.shares > 0
+        ? `📦 建議買進：${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)｜停損虧 -${fmtInt(sz.estLossAmt)} 元 [單筆預算 ${fmtInt(singleBudget)} 元]`
+        : `📦 建議買進：0 股 (預算 ${fmtInt(singleBudget)} 元不足買進 1 股或超過風險上限)`)
+      : `📦 建議買進：無效停損`;
+  }
 
   let light = '🟡 黃燈：已漲一段別追高（有貨續抱）';
   let guide = [
@@ -255,8 +296,9 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   ].join('\n');
 }
 
-export async function buildDailyReportText(universe, positionsInput = null) {
+export async function buildDailyReportText(universe, positionsInput = null, budgetOverride = null) {
   const positions = Array.isArray(positionsInput) ? positionsInput : (await getPositions(true));
+  const activeBudget = Number(budgetOverride) > 0 ? Number(budgetOverride) : (await getSavedLineBudget());
   const w = universe.marketWeather || (await fetchMarketWeather(false));
   const tx = w?.taiex || {};
   const ot = w?.otc || {};
@@ -327,16 +369,23 @@ export async function buildDailyReportText(universe, positionsInput = null) {
     lines.push(`🟢 今日現在可買清單：\n今天剛好沒有過關的綠燈買點股，空手忍住不亂買就是保護本金！`);
   } else {
     lines.push(`🟢 今日「現在可買」綠燈精選（前 ${greenList.length} 檔）：`);
-    lines.push(`(倉位基準：10萬資金｜單筆風險1.5%｜單檔上限25%)`);
+    if (activeBudget > 0) {
+      lines.push(`(依你設定的單筆預算 ${fmtInt(activeBudget)} 元試算｜輸入「選股 新金額」可隨時更改)`);
+    } else {
+      lines.push(`(💡 輸入如「選股 20000」即可指定單筆預算並自動記住試算零股數！)`);
+    }
     for (const s of greenList) {
       const k = s.kline;
       const stopP = k.swingStopLoss ?? k.suggestedStopLoss;
       const riskPct = k.stopRiskPct ?? (k.close > 0 ? +(((k.close - stopP) / k.close) * 100).toFixed(2) : 0);
       const riskStr = riskPct > 8 ? `風險 ${riskPct.toFixed(1)}% ⚠️>8%勿追` : `風險 ${riskPct.toFixed(1)}%`;
-      const sz = calculateSuggestedPosition(k.close, stopP);
-      const szStr = sz.valid
-        ? (sz.shares > 0 ? `📦建議買進：${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)` : `📦建議買進：0 股 (預算不足)`)
-        : `📦建議買進：無效停損`;
+      let szLine = '';
+      if (activeBudget > 0) {
+        const sz = calculateSuggestedPosition(k.close, stopP, { mode: 'single', amount: activeBudget });
+        szLine = sz.valid
+          ? (sz.shares > 0 ? `\n  📦建議買進：${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)` : `\n  📦建議買進：0 股 (預算不足)`)
+          : `\n  📦建議買進：無效停損`;
+      }
       const star = (s.undercutEntryPass && k.close <= k.ma20)
         ? '⚡破底翻綠燈 '
         : (s.powerGreen ? '⭐強力綠燈 ' : '🟢 ');
@@ -348,8 +397,7 @@ export async function buildDailyReportText(universe, positionsInput = null) {
       ].filter(Boolean).join('・');
       lines.push(
         `• ${star}${s.code} ${s.name}（現價 ${fmtNum(k.close)} 元）${tags ? `\n  [${tags}]` : ''}\n` +
-        `  🛑停損 ${fmtNum(stopP)} 元 (${riskStr})\n` +
-        `  ${szStr}`
+        `  🛑停損 ${fmtNum(stopP)} 元 (${riskStr})${szLine}`
       );
     }
   }
@@ -410,7 +458,26 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
-      if (['中線', '季線', '長波段'].includes(text)) {
+      // Standalone budget setter: e.g. "預算 20000" or "金額 20000"
+      const budgetOnlyMatch = text.match(/^(?:預算|金額|投入|本金)\s*([0-9,，]+)\s*元?$/);
+      if (budgetOnlyMatch) {
+        const bVal = parseBudgetArg(budgetOnlyMatch[1]);
+        if (bVal > 0) {
+          await rememberLineBudget(bVal);
+          await sendLineReply(ev.replyToken, `✅ 已記住你的單筆預計投入預算：${fmtInt(bVal)} 元！\n之後輸入「選股」、「中線」或任意股號（如 2330），都會自動用 ${fmtInt(bVal)} 元幫你算建議買進股數！`);
+          continue;
+        }
+      }
+
+      // Mid-term command with optional budget: e.g. "中線" or "中線 20000"
+      const midCmdMatch = text.match(/^(中線|季線|長波段)(?:\s+([0-9,，]+)\s*元?)?$/);
+      if (midCmdMatch) {
+        let activeBudget = parseBudgetArg(midCmdMatch[2]);
+        if (activeBudget > 0) {
+          await rememberLineBudget(activeBudget);
+        } else {
+          activeBudget = await getSavedLineBudget();
+        }
         const universe = await buildScreenerData(false);
         const w = universe.marketWeather || {};
         const midList = universe.stocks
@@ -426,16 +493,24 @@ export async function handleLineWebhookEvents(events = []) {
         if (midList.length === 0) {
           msgLines.push(`今天剛好沒有符合「站穩上揚60日生命線＋業績成長」的中線好買點，耐心等待最安全！`);
         } else {
-          msgLines.push(`(倉位基準：10萬資金｜單筆風險1.5%｜單檔上限25%)`);
+          msgLines.push(
+            activeBudget > 0
+              ? `(依單筆預算 ${fmtInt(activeBudget)} 元試算｜輸入「中線 新金額」可更改)`
+              : `(💡 輸入如「中線 20000」可指定單筆預算試算股數！)`
+          );
           for (const s of midList) {
             const k = s.kline;
             const stopP = k.midStopLoss ?? k.swingStopLoss ?? k.suggestedStopLoss;
             const riskPct = k.close > 0 ? +(((k.close - stopP) / k.close) * 100).toFixed(2) : 0;
             const riskStr = riskPct > 8 ? `風險 ${riskPct.toFixed(1)}% ⚠️>8%勿追` : `風險 ${riskPct.toFixed(1)}%`;
-            const sz = calculateSuggestedPosition(k.close, stopP);
-            const szText = sz.valid
-              ? (sz.shares > 0 ? `${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)` : `0 股 (預算不足)`)
-              : '無效停損';
+            let szLine = '';
+            if (activeBudget > 0) {
+              const sz = calculateSuggestedPosition(k.close, stopP, { mode: 'single', amount: activeBudget });
+              const szText = sz.valid
+                ? (sz.shares > 0 ? `${sz.lotsText} (約 ${fmtInt(sz.investAmt)} 元)` : `0 股 (預算不足)`)
+                : '無效停損';
+              szLine = `\n  📦建議買進：${szText}`;
+            }
             const tag = s.midPowerGreen ? '⭐強力中線 ' : '🐢 ';
             const extraTags = [
               s.revYoY !== null ? `營收+${s.revYoY.toFixed(0)}%` : 'ETF',
@@ -445,8 +520,7 @@ export async function handleLineWebhookEvents(events = []) {
             msgLines.push(
               `• ${tag}${s.code} ${s.name}（現價 ${fmtNum(k.close)}）\n` +
               `  [${extraTags}｜季線 ${fmtNum(k.ma60)}]\n` +
-              `  🛑停損 ${fmtNum(stopP)} (${riskStr})\n` +
-              `  📦建議買進：${szText}`
+              `  🛑停損 ${fmtNum(stopP)} (${riskStr})${szLine}`
             );
           }
         }
@@ -455,9 +529,15 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
-      if (['選股', '綠燈', '日報', '推薦'].includes(text)) {
+      // Screener command with optional budget: e.g. "選股" or "選股 20000"
+      const pickCmdMatch = text.match(/^(選股|綠燈|日報|推薦)(?:\s+([0-9,，]+)\s*元?)?$/);
+      if (pickCmdMatch) {
+        const argBudget = parseBudgetArg(pickCmdMatch[2]);
+        if (argBudget > 0) {
+          await rememberLineBudget(argBudget);
+        }
         const universe = await buildScreenerData(false);
-        const report = await buildDailyReportText(universe);
+        const report = await buildDailyReportText(universe, null, argBudget > 0 ? argBudget : null);
         await sendLineReply(ev.replyToken, report);
         continue;
       }
@@ -531,22 +611,36 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
-      // Otherwise treat input as stock code or stock name lookup!
+      // Otherwise treat input as stock code or stock name lookup, with optional budget: e.g. "2330 20000" or "鴻海 20000" or "2330"
+      const stockWithBudgetMatch = text.match(/^(\S+)\s+([0-9,，]+)\s*元?$/);
+      let queryToken = upper;
+      let activeBudget = 0;
+      if (stockWithBudgetMatch) {
+        const parsedAmt = parseBudgetArg(stockWithBudgetMatch[2]);
+        if (parsedAmt > 0) {
+          queryToken = stockWithBudgetMatch[1].trim().toUpperCase();
+          activeBudget = await rememberLineBudget(parsedAmt);
+        }
+      }
+      if (!activeBudget) {
+        activeBudget = await getSavedLineBudget();
+      }
+
       const universe = await buildScreenerData(false);
-      const exact = universe.searchIndex.find(m => m.code === upper || m.name.toUpperCase() === upper)
-        || universe.searchIndex.find(m => m.code.includes(upper) || m.name.toUpperCase().includes(upper));
+      const exact = universe.searchIndex.find(m => m.code === queryToken || m.name.toUpperCase() === queryToken)
+        || universe.searchIndex.find(m => m.code.includes(queryToken) || m.name.toUpperCase().includes(queryToken));
 
       if (exact) {
         const stock = await getSingleStockDetail(exact.code);
         if (stock) {
-          await sendLineReply(ev.replyToken, formatSingleStockLineMsg(stock, universe.marketWeather));
+          await sendLineReply(ev.replyToken, formatSingleStockLineMsg(stock, universe.marketWeather, activeBudget));
           continue;
         }
       }
 
       await sendLineReply(
         ev.replyToken,
-        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號或股名（如：2330、鴻海、0050）\n• 「選股」看今日🏃短波段綠燈股\n• 「中線」看今日🐢中線大波段綠燈股\n• 「天氣」看今日台股大盤天氣\n• 「持股」看你的移動停利提醒`
+        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號＋單筆預算（如：2330 20000）➔ 試算股數並自動記住金額\n• 「選股 20000」或「選股」➔ 看今日綠燈股\n• 「中線 20000」或「中線」➔ 看中線大波段股\n• 「天氣」看雙大盤紅綠燈\n• 「持股」看你的移動停利提醒`
       );
     }
   }

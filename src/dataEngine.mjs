@@ -1158,19 +1158,60 @@ function getStatutoryMinReportPeriods(now = new Date()) {
   };
 }
 
-// Shared Position Sizing helper (零股友善：預設 100,000 元資金，來回成本取 max(收盤價*股數*0.006, 40) 攤提回每股)
+// Shared Position Sizing helper
+// 支援兩種模式（不強迫死板預設本金）：
+// - mode: 'single'（預設，模式 A：直接指定單筆預算 amount，不再乘以 25%；搭配停損距離與單筆最大虧損 1.5% 折算本筆風控）
+// - mode: 'account'（模式 B：依總帳戶資金 amount 分配，套用 maxPosPct=25% 單檔上限與 riskPct=1.5% 單筆風險）
 export function calculateSuggestedPosition(close, stopPrice, opts = {}) {
-  const capital = Number(opts.capital) > 0 ? Number(opts.capital) : (Number(process.env.DEFAULT_CAPITAL) || 100000);
+  const mode = opts.mode === 'account' ? 'account' : 'single';
+  const rawAmt = opts.amount !== undefined ? Number(opts.amount) : Number(opts.capital);
+  const amount = Number.isFinite(rawAmt) && rawAmt > 0 ? rawAmt : 0;
   const riskPct = Number(opts.riskPct) > 0 ? Number(opts.riskPct) : 1.5;
   const maxPosPct = Number(opts.maxPosPct) > 0 ? Number(opts.maxPosPct) : 25;
 
-  const priceDiff = close - stopPrice;
-  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || priceDiff <= 0) {
-    return { valid: false, lotsText: '無效停損', shares: 0, lots: 0, odd: 0, investAmt: 0, estLossAmt: 0, perShareRisk: 0, minFeeApplied: false, capital, riskPct, maxPosPct };
+  if (amount <= 0) {
+    return {
+      valid: false,
+      emptyBudget: true,
+      mode,
+      lotsText: '請輸入預計投入金額',
+      shares: 0,
+      lots: 0,
+      odd: 0,
+      investAmt: 0,
+      estLossAmt: 0,
+      perShareRisk: 0,
+      minFeeApplied: false,
+      amount: 0,
+      riskPct,
+      maxPosPct
+    };
   }
 
-  const maxLossBudget = capital * (riskPct / 100);
-  const maxPosBudget = capital * (maxPosPct / 100);
+  const priceDiff = close - stopPrice;
+  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || priceDiff <= 0) {
+    return {
+      valid: false,
+      emptyBudget: false,
+      mode,
+      lotsText: '無效停損',
+      shares: 0,
+      lots: 0,
+      odd: 0,
+      investAmt: 0,
+      estLossAmt: 0,
+      perShareRisk: 0,
+      minFeeApplied: false,
+      amount,
+      riskPct,
+      maxPosPct
+    };
+  }
+
+  // 模式 A（直接指定單筆預算）：本筆投入上限即為 amount（不乘 25%）；風控以等效 4 檔配置折算本筆最大可承受虧損 (amount * 4 * riskPct%)
+  // 模式 B（依總帳戶資金分配）：單檔投入上限 = amount * maxPosPct%，單筆最大可承受虧損 = amount * riskPct%
+  const maxPosBudget = mode === 'single' ? amount : (amount * (maxPosPct / 100));
+  const maxLossBudget = mode === 'single' ? (amount * 4 * (riskPct / 100)) : (amount * (riskPct / 100));
 
   // 同時滿足 (A) 0.6% 比例稅費上限 與 (B) 最低 40 元來回手續費緩衝上限：
   // totalLoss(S) = S * priceDiff + max(close * S * 0.006, 40) <= maxLossBudget
@@ -1205,6 +1246,8 @@ export function calculateSuggestedPosition(close, stopPrice, opts = {}) {
 
   return {
     valid: true,
+    emptyBudget: false,
+    mode,
     shares,
     lots,
     odd,
@@ -1213,7 +1256,10 @@ export function calculateSuggestedPosition(close, stopPrice, opts = {}) {
     estLossAmt,
     perShareRisk,
     minFeeApplied,
-    capital,
+    cappedByPos: sharesByCap < sharesByRisk,
+    amount,
+    maxPosBudget,
+    maxLossBudget,
     riskPct,
     maxPosPct
   };

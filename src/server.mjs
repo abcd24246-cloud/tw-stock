@@ -15,7 +15,8 @@ import {
   verifyLineSignature,
   sendLinePush,
   buildDailyReportText,
-  handleLineWebhookEvents
+  handleLineWebhookEvents,
+  rememberLineBudget
 } from './lineBot.mjs';
 import { getCloudMemoryInfo } from './cloudStore.mjs';
 
@@ -186,8 +187,12 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(body.positions)) {
         positions = await savePositions(body.positions);
       }
+      const singleBudget = Number(body.singleBudget) > 0 ? Number(body.singleBudget) : null;
+      if (singleBudget) {
+        await rememberLineBudget(singleBudget);
+      }
       const universe = await buildScreenerData(false);
-      const text = await buildDailyReportText(universe, positions);
+      const text = await buildDailyReportText(universe, positions, singleBudget);
       await sendLinePush(text);
       return sendJson(res, 200, { ok: true, message: '已成功發送到你的 LINE！' });
     }

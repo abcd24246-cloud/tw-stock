@@ -43,6 +43,7 @@ function normalizeState(raw) {
     positions: Array.isArray(obj.positions) ? obj.positions : [],
     watchlist: Array.isArray(obj.watchlist) ? obj.watchlist : null,
     lineUserId: typeof obj.lineUserId === 'string' ? obj.lineUserId : '',
+    lineSingleBudget: Number(obj.lineSingleBudget) > 0 ? Number(obj.lineSingleBudget) : 0,
     updatedAt: obj.updatedAt || new Date().toISOString()
   };
 }

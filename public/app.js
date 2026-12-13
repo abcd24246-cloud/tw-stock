@@ -1,4 +1,5 @@
 const savedHorizon = localStorage.getItem('tw_screener_horizon') === 'mid' ? 'mid' : 'short';
+const savedBudgetMode = localStorage.getItem('tw_screener_budget_mode_v1') === 'account' ? 'account' : 'single';
 const state = {
   stocks: [],
   watchlist: [],
@@ -6,6 +7,7 @@ const state = {
   searchIndex: [],
   marketWeather: null,
   strategyHorizon: savedHorizon, // 'short' (20MA, 2~6w) | 'mid' (60MA, 2~6m)
+  budgetMode: savedBudgetMode,   // 'single' (模式A：指定單筆預算，預設) | 'account' (模式B：總帳戶資金分配)
   activeTab: 'sop_buy',
   onlyFundPass: true,
   showExtraMA: false,
@@ -37,6 +39,11 @@ function marketName(m) {
 
 const LS_WATCHLIST = 'tw_screener_watchlist_v1';
 const LS_POSITIONS = 'tw_screener_positions_v1';
+const LS_BUDGET_MODE = 'tw_screener_budget_mode_v1';
+const LS_BUDGET_SINGLE = 'tw_screener_single_amt_v1';
+const LS_BUDGET_ACCOUNT = 'tw_screener_account_amt_v1';
+const LS_RISK_PCT = 'tw_screener_risk_pct_v3';
+const LS_MAXPOS_PCT = 'tw_screener_maxpos_pct_v3';
 
 // 【模組 2-6：動態讀取頂端量能參數並執行 MV5 > 500張、1.2x 起漲量、3.0x 爆量出貨排除／低檔爆量警示】
 function getVolParams() {
@@ -67,19 +74,42 @@ function evaluateDynamicVolume(s) {
   return { liquidityPass, climaxExcluded, climaxWarning, volBreakoutPass, mv5 };
 }
 
-// 【模組 4-3：建議買進股數計算器（預設 100,000 元零股基準，來回成本取 max(收盤價*股數*0.006, 40) 攤提回每股）】
+// 【模組 4-3：建議買進股數計算器（支援模式A指定單筆預算 & 模式B總帳戶分配；空值/0不強迫套用預設本金）】
 function computePositionSize(close, stopPrice) {
-  const capital = Math.max(0, Number(el('top-capital')?.value) || 100000);
-  const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
-  const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
+  const mode = state.budgetMode === 'account' ? 'account' : 'single';
+  const rawCapStr = (el('top-capital')?.value ?? '').trim();
+  const amount = rawCapStr === '' ? 0 : Number(rawCapStr);
+  const riskPct = Math.max(0.1, Number(el('top-risk-pct')?.value) || 1.5);
+  const maxPosPct = Math.max(1, Number(el('top-max-pos-pct')?.value) || 25);
 
-  const maxLossBudget = capital * (riskPct / 100);
-  const maxPosBudget = capital * (maxPosPct / 100);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return {
+      valid: false,
+      emptyBudget: true,
+      mode,
+      lotsText: '請於上方輸入預計投入金額',
+      shares: 0,
+      lots: 0,
+      odd: 0,
+      investAmt: 0,
+      estLossAmt: 0,
+      perShareRisk: 0,
+      minFeeApplied: false,
+      amount: 0,
+      maxLossBudget: 0,
+      maxPosBudget: 0
+    };
+  }
+
+  const maxPosBudget = mode === 'single' ? amount : (amount * (maxPosPct / 100));
+  const maxLossBudget = mode === 'single' ? (amount * 4 * (riskPct / 100)) : (amount * (riskPct / 100));
   const priceDiff = close - stopPrice;
 
   if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || priceDiff <= 0) {
     return {
       valid: false,
+      emptyBudget: false,
+      mode,
       lotsText: '無效停損',
       shares: 0,
       lots: 0,
@@ -88,6 +118,7 @@ function computePositionSize(close, stopPrice) {
       estLossAmt: 0,
       perShareRisk: 0,
       minFeeApplied: false,
+      amount,
       maxLossBudget,
       maxPosBudget
     };
@@ -125,6 +156,8 @@ function computePositionSize(close, stopPrice) {
 
   return {
     valid: true,
+    emptyBudget: false,
+    mode,
     shares,
     lots,
     odd,
@@ -135,7 +168,7 @@ function computePositionSize(close, stopPrice) {
     totalFee,
     minFeeApplied,
     cappedByPos: sharesByCap < sharesByRisk,
-    capital,
+    amount,
     riskPct,
     maxPosPct,
     maxLossBudget,
@@ -143,13 +176,43 @@ function computePositionSize(close, stopPrice) {
   };
 }
 
+function saveBudgetInputsToStorage() {
+  const mode = state.budgetMode === 'account' ? 'account' : 'single';
+  const rawCapStr = (el('top-capital')?.value ?? '').trim();
+  const rawRiskStr = (el('top-risk-pct')?.value ?? '').trim();
+  const rawMaxPosStr = (el('top-max-pos-pct')?.value ?? '').trim();
+
+  localStorage.setItem(LS_BUDGET_MODE, mode);
+  localStorage.setItem(mode === 'single' ? LS_BUDGET_SINGLE : LS_BUDGET_ACCOUNT, rawCapStr);
+  if (rawRiskStr !== '') localStorage.setItem(LS_RISK_PCT, rawRiskStr);
+  if (rawMaxPosStr !== '') localStorage.setItem(LS_MAXPOS_PCT, rawMaxPosStr);
+}
+
 function updateTopBarSummary() {
-  const capital = Math.max(0, Number(el('top-capital')?.value) || 100000);
-  const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
-  const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
+  const mode = state.budgetMode === 'account' ? 'account' : 'single';
+  const rawCapStr = (el('top-capital')?.value ?? '').trim();
+  const amount = rawCapStr === '' ? 0 : Number(rawCapStr);
+  const riskPct = Math.max(0.1, Number(el('top-risk-pct')?.value) || 1.5);
+  const maxPosPct = Math.max(1, Number(el('top-max-pos-pct')?.value) || 25);
   const sumEl = el('pcb-summary');
-  if (sumEl) {
-    sumEl.textContent = `單筆最大可承受虧損：${fmtInt(capital * riskPct / 100)} 元（${riskPct}%）｜ 單檔最高資金上限：${fmtInt(capital * maxPosPct / 100)} 元（${maxPosPct}%）`;
+  if (!sumEl) return;
+
+  if (!Number.isFinite(amount) || amount <= 0) {
+    sumEl.textContent = mode === 'single'
+      ? '💡 請於下方輸入「本筆預計投入預算」（自動記憶於瀏覽器，下次開啟免重填）'
+      : '💡 請於下方輸入「總帳戶操作資金」（自動記憶於瀏覽器，下次開啟免重填）';
+    sumEl.style.color = '#fde047';
+    return;
+  }
+
+  sumEl.style.color = '#93c5fd';
+  if (mode === 'single') {
+    const lossCap = Math.round(amount * 4 * (riskPct / 100));
+    sumEl.textContent = `本筆投入上限：${fmtInt(amount)} 元（不乘25%打折）｜ 本筆停損風控上限：${fmtInt(lossCap)} 元（依 ${riskPct}% 風控折算本筆 ${(riskPct * 4).toFixed(1)}%）`;
+  } else {
+    const posCap = Math.round(amount * (maxPosPct / 100));
+    const lossCap = Math.round(amount * (riskPct / 100));
+    sumEl.textContent = `單檔最高資金上限：${fmtInt(posCap)} 元（${maxPosPct}%）｜ 單筆最大可承受虧損：${fmtInt(lossCap)} 元（${riskPct}%）`;
   }
 }
 
@@ -997,16 +1060,18 @@ function renderList() {
       ? `<span class="badge badge-risk-danger" title="距離前波低點停損已超過 8%，離起漲點太遠、不宜追高！">⚠️ 停損距離 ${riskPct.toFixed(1)}% (&gt;8%勿追)</span>`
       : `<span class="badge badge-risk-safe">🛡️ 停損距離 ${riskPct.toFixed(1)}%</span>`;
 
-    // 【模組 4-3：針對每檔選出個股自動換算零股/整張、預估投入金額、停損預估虧損金額】
+    // 【模組 4-3：針對每檔選出個股自動換算零股/整張、預估投入金額、停損預估虧損金額；空值/0時提示輸入】
     const sz = computePositionSize(k.close, swingStop);
-    const posRowHtml = sz.valid
-      ? (sz.shares > 0
-        ? `<div class="pos-size-row">
-             <span>📦 建議買進：<b style="color:#93c5fd;">${sz.lotsText}</b> (約 <b>${fmtInt(sz.investAmt)}</b> 元)</span>
-             <span>停損虧 <b class="down">-${fmtInt(sz.estLossAmt)}</b> 元</span>
-           </div>`
-        : `<div class="pos-size-row"><span>📦 建議買進：<b style="color:#fde047;">0 股（預算不足）</b></span></div>`)
-      : `<div class="pos-size-row"><span>📦 建議買進：<b class="down">無效停損</b></span></div>`;
+    const posRowHtml = sz.emptyBudget
+      ? `<div class="pos-size-row"><span style="color:#fde047;">💡 請於上方輸入預計投入金額</span></div>`
+      : sz.valid
+        ? (sz.shares > 0
+          ? `<div class="pos-size-row">
+               <span>📦 建議買進：<b style="color:#93c5fd;">${sz.lotsText}</b> (約 <b>${fmtInt(sz.investAmt)}</b> 元)</span>
+               <span>停損虧 <b class="down">-${fmtInt(sz.estLossAmt)}</b> 元</span>
+             </div>`
+          : `<div class="pos-size-row"><span>📦 建議買進：<b style="color:#fde047;">0 股（預算不足）</b></span></div>`)
+        : `<div class="pos-size-row"><span>📦 建議買進：<b class="down">無效停損</b></span></div>`;
 
     return `
       <div class="stock-card ${isSelected ? 'selected' : ''}" data-code="${s.code}">
@@ -1528,24 +1593,31 @@ function renderKlineChart(s) {
   svg.addEventListener('touchmove', handleTouch, { passive: true });
 }
 
-// 【模組 4-3：建議買進張數計算器（與頂端三個欄位連動）】
+// 【模組 4-3：建議買進股數計算器（與頂端模式 A / 模式 B 連動並寫入 localStorage）】
 function recalcRisk() {
   const entry = Number(el('c-entry')?.value) || 0;
   const stop = Number(el('c-stop')?.value) || 0;
 
+  saveBudgetInputsToStorage();
   updateTopBarSummary();
 
-  const capital = Math.max(0, Number(el('top-capital')?.value) || 100000);
-  const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
-  const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
-
-  localStorage.setItem('tw_screener_cap_v3', String(capital));
-  localStorage.setItem('tw_screener_risk_v2', String(riskPct));
-  localStorage.setItem('tw_screener_maxpos_v2', String(maxPosPct));
-
-  if (capital <= 0 || entry <= 0) return;
+  if (entry <= 0) return;
 
   const sz = computePositionSize(entry, stop);
+  const target2R = stop > 0 && entry > stop ? +(entry + (entry - stop) * 2).toFixed(2) : null;
+
+  if (sz.emptyBudget) {
+    el('r-shares').textContent = '請於上方輸入預計投入金額';
+    el('r-lots-hint').textContent = '輸入後自動記憶於瀏覽器，下次開啟免重填';
+    el('r-cost').textContent = '--';
+    const costPctEl = el('r-cost-pct');
+    if (costPctEl) costPctEl.textContent = state.budgetMode === 'single' ? '模式 A：直接以單筆預算為上限（不乘25%）' : '模式 B：受單檔最高資金上限控管';
+    el('r-max-loss').textContent = '--';
+    el('r-loss-pct').textContent = '';
+    el('r-target').textContent = target2R ? `${fmtNum(target2R)} 元` : '--';
+    return;
+  }
+
   if (!sz.valid) {
     el('r-shares').textContent = '無效停損';
     el('r-lots-hint').textContent = '停損價須低於最新收盤價／買進價';
@@ -1559,25 +1631,32 @@ function recalcRisk() {
   state.lastSuggestedShares = sz.shares > 0 ? sz.shares : 100;
 
   let hint = `共 ${fmtInt(sz.shares)} 股`;
-  if (sz.cappedByPos) {
-    hint += `（已受單檔最高資金上限 ${maxPosPct}% 限制）`;
+  if (sz.mode === 'single') {
+    hint += sz.cappedByPos
+      ? `（已用滿單筆預算 ${fmtInt(sz.amount)} 元上限）`
+      : `（因停損距離較寬，由 ${sz.riskPct}% 風控自動縮減股數）`;
   } else {
-    hint += `（由單筆最大虧損 ${riskPct}% 風控決定）`;
+    hint += sz.cappedByPos
+      ? `（已受單檔最高資金上限 ${sz.maxPosPct}% 限制）`
+      : `（由單筆最大虧損 ${sz.riskPct}% 風控決定）`;
   }
 
-  const posRatio = capital > 0 ? ((sz.investAmt / capital) * 100).toFixed(1) : '0.0';
-  const lossRatio = capital > 0 ? ((sz.estLossAmt / capital) * 100).toFixed(2) : '0.00';
-  const target2R = +(entry + (entry - stop) * 2).toFixed(2);
+  const posRatio = sz.amount > 0 ? ((sz.investAmt / sz.amount) * 100).toFixed(1) : '0.0';
+  const lossRatio = sz.amount > 0 ? ((sz.estLossAmt / sz.amount) * 100).toFixed(2) : '0.00';
 
   el('r-shares').textContent = sz.lotsText;
   el('r-lots-hint').textContent = hint;
   el('r-cost').textContent = `${fmtInt(sz.investAmt)} 元`;
   const costPctEl = el('r-cost-pct');
-  if (costPctEl) costPctEl.textContent = `佔總操作資金 ${posRatio}%（上限 ${maxPosPct}%）`;
+  if (costPctEl) {
+    costPctEl.textContent = sz.mode === 'single'
+      ? `佔本筆預算 ${posRatio}%（上限 ${fmtInt(sz.amount)} 元，不打折）`
+      : `佔總操作資金 ${posRatio}%（上限 ${sz.maxPosPct}%）`;
+  }
   const feeNote = sz.minFeeApplied ? '最低40元手續費緩衝' : '0.6%稅費';
   el('r-max-loss').textContent = `-${fmtInt(sz.estLossAmt)} 元`;
-  el('r-loss-pct').textContent = `佔總資金 ${lossRatio}%（每股風險含${feeNote} = ${fmtNum(sz.perShareRisk)} 元）`;
-  el('r-target').textContent = `${fmtNum(target2R)} 元`;
+  el('r-loss-pct').textContent = `${sz.mode === 'single' ? '佔本筆預算' : '佔總資金'} ${lossRatio}%（每股風險含${feeNote} = ${fmtNum(sz.perShareRisk)} 元）`;
+  el('r-target').textContent = target2R ? `${fmtNum(target2R)} 元` : '--';
 }
 
 // Open / Save / Remove Position in Automatic Sell Alert Butler
@@ -1745,17 +1824,51 @@ function setupSearch() {
 
 // Wire up events
 function init() {
-  const savedCap = localStorage.getItem('tw_screener_cap_v3');
-  const savedRisk = localStorage.getItem('tw_screener_risk_v2');
-  const savedMaxPos = localStorage.getItem('tw_screener_maxpos_v2');
+  const savedRisk = localStorage.getItem(LS_RISK_PCT) ?? localStorage.getItem('tw_screener_risk_v2');
+  const savedMaxPos = localStorage.getItem(LS_MAXPOS_PCT) ?? localStorage.getItem('tw_screener_maxpos_v2');
   const savedVolB = localStorage.getItem('tw_screener_vol_b_v2');
   const savedVolC = localStorage.getItem('tw_screener_vol_c_v2');
-  if (savedCap) el('top-capital').value = savedCap;
-  if (savedRisk) el('top-risk-pct').value = savedRisk;
-  if (savedMaxPos) el('top-max-pos-pct').value = savedMaxPos;
+  if (savedRisk !== null && savedRisk !== '') el('top-risk-pct').value = savedRisk;
+  if (savedMaxPos !== null && savedMaxPos !== '') el('top-max-pos-pct').value = savedMaxPos;
   if (savedVolB) el('top-vol-breakout').value = savedVolB;
   if (savedVolC) el('top-vol-climax').value = savedVolC;
-  updateTopBarSummary();
+
+  const syncBudgetModeUI = () => {
+    const isSingle = state.budgetMode !== 'account';
+    document.querySelectorAll('.bmode-pill').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-bmode') === state.budgetMode);
+    });
+    const lblAmt = el('lbl-budget-amt');
+    const capInput = el('top-capital');
+    const maxPosField = el('field-max-pos');
+    if (lblAmt) {
+      lblAmt.textContent = isSingle ? '💵 本筆預計投入預算（元）' : '💰 總帳戶操作資金（元）';
+    }
+    if (capInput) {
+      capInput.placeholder = isSingle ? '例如 20000（不乘25%）' : '例如 100000（套用25%上限）';
+      capInput.step = isSingle ? '1000' : '10000';
+      const storedVal = localStorage.getItem(isSingle ? LS_BUDGET_SINGLE : LS_BUDGET_ACCOUNT);
+      capInput.value = storedVal !== null ? storedVal : '';
+    }
+    if (maxPosField) {
+      maxPosField.style.display = isSingle ? 'none' : 'block';
+    }
+    updateTopBarSummary();
+  };
+
+  document.querySelectorAll('.bmode-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const nextMode = btn.getAttribute('data-bmode') === 'account' ? 'account' : 'single';
+      if (state.budgetMode === nextMode) return;
+      state.budgetMode = nextMode;
+      localStorage.setItem(LS_BUDGET_MODE, nextMode);
+      syncBudgetModeUI();
+      recalcRisk();
+      renderList();
+    });
+  });
+
+  syncBudgetModeUI();
 
   // Short-Swing vs Mid-Term Horizon Switch
   const syncHorizonUI = () => {
@@ -1849,10 +1962,18 @@ function init() {
     btn.disabled = true;
     btn.textContent = '⏳ 傳送至 LINE 中...';
     try {
+      const rawAmt = Number((el('top-capital')?.value ?? '').trim()) || 0;
+      const maxPosPct = Math.max(1, Number(el('top-max-pos-pct')?.value) || 25);
+      const effSingleBudget = rawAmt > 0
+        ? (state.budgetMode === 'account' ? Math.round(rawAmt * maxPosPct / 100) : Math.round(rawAmt))
+        : 0;
       const res = await fetch('/api/line/test-push', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ positions: state.positions })
+        body: JSON.stringify({
+          positions: state.positions,
+          ...(effSingleBudget > 0 ? { singleBudget: effSingleBudget } : {})
+        })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || '傳送失敗');
