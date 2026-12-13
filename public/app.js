@@ -38,6 +38,109 @@ function marketName(m) {
 const LS_WATCHLIST = 'tw_screener_watchlist_v1';
 const LS_POSITIONS = 'tw_screener_positions_v1';
 
+// 【模組 2-6：動態讀取頂端量能參數並執行 MV5 > 500張、1.2x 起漲量、3.0x 爆量出貨排除／低檔爆量警示】
+function getVolParams() {
+  const volBreakoutMult = Math.max(0.5, Number(el('top-vol-breakout')?.value) || 1.2);
+  const volClimaxMult = Math.max(1.5, Number(el('top-vol-climax')?.value) || 3.0);
+  return { volBreakoutMult, volClimaxMult };
+}
+
+function evaluateDynamicVolume(s) {
+  const k = s?.kline;
+  if (!k) return { liquidityPass: false, climaxExcluded: false, climaxWarning: false, volBreakoutPass: false };
+  const { volBreakoutMult, volClimaxMult } = getVolParams();
+  const mv5 = k.mv5 ?? k.volumeLots ?? 0;
+  const liquidityPass = mv5 > 500;
+  const prevClose = k.prevClose ?? (k.close - (k.change || 0));
+  const isRedOrUp = (k.close >= k.open) || (k.close > prevClose);
+  const volBreakoutPass = k.volumeLots > mv5 * volBreakoutMult && isRedOrUp;
+  const isClimax = mv5 > 0 && k.volumeLots > mv5 * volClimaxMult;
+
+  const hasRange = k.high > k.low;
+  const longUpperShadow = hasRange && ((k.high - k.close) / (k.high - k.low) > 0.5);
+  const blackCandle = k.close < k.open;
+  const excessiveBias20 = k.bias20 !== null && k.bias20 > 10;
+
+  const climaxExcluded = isClimax && (longUpperShadow || blackCandle || excessiveBias20);
+  const climaxWarning = isClimax && !climaxExcluded;
+
+  return { liquidityPass, climaxExcluded, climaxWarning, volBreakoutPass, mv5 };
+}
+
+// 【模組 4-3：建議買進張數計算器（倉位控管，含 0.6% 來回交易成本估算）】
+function computePositionSize(close, stopPrice) {
+  const capital = Math.max(0, Number(el('top-capital')?.value) || 1000000);
+  const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
+  const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
+
+  const maxLossBudget = capital * (riskPct / 100);
+  const maxPosBudget = capital * (maxPosPct / 100);
+
+  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || close <= stopPrice) {
+    return {
+      valid: false,
+      lotsText: '無效停損',
+      shares: 0,
+      lots: 0,
+      odd: 0,
+      investAmt: 0,
+      estLossAmt: 0,
+      maxLossBudget,
+      maxPosBudget
+    };
+  }
+
+  const perShareRisk = (close - stopPrice) + (close * 0.006);
+  if (perShareRisk <= 0) {
+    return {
+      valid: false,
+      lotsText: '無效停損',
+      shares: 0,
+      lots: 0,
+      odd: 0,
+      investAmt: 0,
+      estLossAmt: 0,
+      maxLossBudget,
+      maxPosBudget
+    };
+  }
+
+  const sharesByRisk = Math.floor(maxLossBudget / perShareRisk);
+  const sharesByCap = Math.floor(maxPosBudget / close);
+  const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
+  const lots = Math.floor(shares / 1000);
+  const odd = shares % 1000;
+  const investAmt = Math.round(shares * close);
+  const estLossAmt = Math.round(shares * perShareRisk);
+
+  return {
+    valid: true,
+    shares,
+    lots,
+    odd,
+    lotsText: `${lots} 張 ${odd} 股`,
+    investAmt,
+    estLossAmt,
+    perShareRisk,
+    cappedByPos: sharesByCap < sharesByRisk,
+    capital,
+    riskPct,
+    maxPosPct,
+    maxLossBudget,
+    maxPosBudget
+  };
+}
+
+function updateTopBarSummary() {
+  const capital = Math.max(0, Number(el('top-capital')?.value) || 1000000);
+  const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
+  const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
+  const sumEl = el('pcb-summary');
+  if (sumEl) {
+    sumEl.textContent = `單筆最大可承受虧損：${fmtInt(capital * riskPct / 100)} 元（${riskPct}%）｜ 單檔最高資金上限：${fmtInt(capital * maxPosPct / 100)} 元（${maxPosPct}%）`;
+  }
+}
+
 function readLocalJson(key) {
   try {
     const raw = localStorage.getItem(key);
@@ -317,6 +420,48 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
   const targetPrice = +(k.close + riskGap * 2).toFixed(2);
   const buyZoneLow = k.ma20;
   const buyZoneHigh = +(k.ma20 * 1.04).toFixed(2);
+
+  if (sig === 'climax_out') {
+    return {
+      color: 'red',
+      badge: '🚫 爆量出貨嫌疑(剔除)',
+      headline: '🚫 紅燈警戒：爆量留長上影線／收黑／乖離過大（疑似主力出貨）',
+      reason: k.climaxExcludeReason || '今日成交量超過 5 日均量 3 倍且出現出貨訊號，系統已自動從選股清單剔除！',
+      p1Label: '🚫 空手建議',
+      p1Val: '嚴禁追高！',
+      p1Sub: '疑似主力高檔倒貨或短線力竭',
+      p2Label: '🛑 前波低點停損價（前20日低 × 0.985）',
+      p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
+      p2Sub: stopSubText,
+      p2Warn: true,
+      p3Label: '👀 觀察重點',
+      p3Val: '爆量高點未過不碰',
+      p3Sub: '切勿接主力出貨籌碼',
+      stopPrice,
+      targetPrice
+    };
+  }
+
+  if (sig === 'flat_ma') {
+    return {
+      color: 'yellow',
+      badge: '🟡 均線下彎(防假反彈)',
+      headline: '🟡 黃燈：雖站上月線，但月線斜率尚未翻揚向上（過濾空頭假反彈）',
+      reason: `目前收盤（${fmtNum(k.close)} 元）雖在月線（${fmtNum(k.ma20)} 元）之上，但今日月線仍低於 5 日前月線（斜率 ${k.ma20SlopeDiff}），依規格必須等均線斜率正式向上再進場！`,
+      p1Label: '⏳ 空手建議',
+      p1Val: '等月線斜率翻正',
+      p1Sub: '今日 20MA 須大於 5 日前 20MA',
+      p2Label: '🛑 前波低點停損價（前20日低 × 0.985）',
+      p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
+      p2Sub: stopSubText,
+      p2Warn: stopRiskHigh,
+      p3Label: '🎯 若已持有・參考目標',
+      p3Val: `約 ${fmtNum(targetPrice)} 元`,
+      p3Sub: '均線走平期宜見好就收',
+      stopPrice,
+      targetPrice
+    };
+  }
 
   if (sig === 'below') {
     return {
@@ -687,29 +832,38 @@ function getFilteredStocks() {
 
   let list = state.stocks.filter(s => {
     if (!s.kline) return false;
+    const isWatchOrHeld = state.watchlist.includes(s.code) || heldCodes.has(s.code);
+    if (tab === 'watchlist') {
+      return isWatchOrHeld;
+    }
+
+    // 【模組 2-6：基本流動性門檻 MV5 > 500 張 ＋ 爆量出貨直接剔除】
+    const dynVol = evaluateDynamicVolume(s);
+    if (!dynVol.liquidityPass || dynVol.climaxExcluded) return false;
     if (checkFund && !s.fundamentalPass && !/^00/.test(s.code)) return false;
 
-    if (tab === 'watchlist') {
-      return state.watchlist.includes(s.code) || heldCodes.has(s.code);
-    }
     if (tab === 'whale_lock') {
       return s.whaleLock === 'heavy' || s.whaleLock === 'mild' || (s.trustStreak >= 3 && s.trust5dSharePct >= 1.0);
     }
 
     if (isMid) {
       const midSig = s.kline.midSignalType;
-      if (tab === 'sop_buy') return Boolean(s.midGreen);
-      if (tab === 'power_green') return Boolean(s.midPowerGreen);
+      const midSlopeOk = Boolean(s.kline.ma60Rising) && s.kline.close > (s.kline.ma60 || Infinity);
+      if (tab === 'sop_buy') return Boolean(s.midGreen) && midSlopeOk;
+      if (tab === 'power_green') return Boolean(s.midPowerGreen) && midSlopeOk;
       if (tab === 'wait_pullback') return midSig === 'overheated';
       return true;
     }
 
     const sig = s.kline.signalType;
+    const slopeAndAboveOk = Boolean(s.kline.ma20Rising) && s.kline.close > (s.kline.ma20 || Infinity);
+    const isBuySignal = (sig === 'buy_a' && dynVol.volBreakoutPass) || sig === 'buy_b';
+
     if (tab === 'sop_buy') {
-      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b');
+      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && slopeAndAboveOk && isBuySignal;
     }
     if (tab === 'power_green') {
-      return Boolean(s.powerGreen) || ((s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b') && s.kline.engineStatus === 'ignited');
+      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && slopeAndAboveOk && isBuySignal && (s.kline.kdMacdResonance || s.kline.engineStatus === 'ignited') && !s.kline.stopRiskHigh;
     }
     if (tab === 'wait_pullback') {
       return sig === 'overheated';
@@ -765,8 +919,12 @@ function renderList() {
         ? 'background:rgba(239,68,68,0.2); color:#fca5a5; border:1px solid rgba(239,68,68,0.5);'
         : 'background:rgba(245,158,11,0.18); color:#fde047; border:1px solid rgba(245,158,11,0.4);';
 
+    const dynVol = evaluateDynamicVolume(s);
     const instBadges = [];
     if (isHeld) instBadges.push(`<span class="badge" style="background:#2563eb; color:#fff;">🔔 盯盤管家中</span>`);
+    if (dynVol.climaxWarning) {
+      instBadges.push(`<span class="badge badge-climax-warn" title="低檔強勢爆量超過 5 日均量 3 倍！切勿在隔日開盤直接市價追高">⚠️ 爆量過熱（防隔日震盪）</span>`);
+    }
     if (s.undercutReversal) {
       instBadges.push(`<span class="badge badge-undercut" title="近3日盤中跌破前20日低點後當日收復前低，且當日外資或投信買超！">⚡ 破底翻+法人買</span>`);
     }
@@ -783,18 +941,29 @@ function renderList() {
       } else if (s.dividendYield !== null && s.dividendYield >= 4) {
         instBadges.push(`<span class="badge badge-fund-ok">💰 殖利率${s.dividendYield}%</span>`);
       }
+    } else if (k.kdMacdResonance) {
+      instBadges.push(`<span class="badge badge-engine">🔥 KD低檔+MACD共振</span>`);
     } else if (k.engineStatus === 'ignited') {
-      instBadges.push(`<span class="badge badge-engine">🔥 雙引擎點火</span>`);
+      instBadges.push(`<span class="badge badge-engine">⚡ 多頭動能續強</span>`);
     }
 
-    // 【功能 B：前波低點自動停損計算 ＆ 超過 8% 警示顏色標註】
+    // 【功能 B / 模組 4-1：前波低點自動停損計算 ＆ 超過 8% 警示顏色標註】
     const swingLow = k.swingLow20 ?? +(k.suggestedStopLoss / 0.985).toFixed(2);
-    const swingStop = k.swingStopLoss ?? k.suggestedStopLoss;
-    const riskPct = k.stopRiskPct ?? (k.close > 0 ? +(((k.close - swingStop) / k.close) * 100).toFixed(2) : 0);
+    const swingStop = state.strategyHorizon === 'mid' ? (k.midStopLoss || k.swingStopLoss || k.suggestedStopLoss) : (k.swingStopLoss ?? k.suggestedStopLoss);
+    const riskPct = k.close > 0 ? +(((k.close - swingStop) / k.close) * 100).toFixed(2) : 0;
     const isHighRisk = riskPct > 8;
     const riskBadgeHtml = isHighRisk
       ? `<span class="badge badge-risk-danger" title="距離前波低點停損已超過 8%，離起漲點太遠、不宜追高！">⚠️ 停損距離 ${riskPct.toFixed(1)}% (&gt;8%勿追)</span>`
       : `<span class="badge badge-risk-safe">🛡️ 停損距離 ${riskPct.toFixed(1)}%</span>`;
+
+    // 【模組 4-3：針對每檔選出個股自動換算「整張＋零股」、預估投入金額、停損預估虧損金額】
+    const sz = computePositionSize(k.close, swingStop);
+    const posRowHtml = sz.valid
+      ? `<div class="pos-size-row">
+           <span>📦 建議買進 <b style="color:#93c5fd;">${sz.lotsText}</b></span>
+           <span>投入 <b>${fmtInt(sz.investAmt)}</b> 元 ／ 停損虧 <b class="down">-${fmtInt(sz.estLossAmt)}</b> 元</span>
+         </div>`
+      : `<div class="pos-size-row"><span>📦 建議買進：<b class="down">無效停損</b></span></div>`;
 
     return `
       <div class="stock-card ${isSelected ? 'selected' : ''}" data-code="${s.code}">
@@ -815,6 +984,7 @@ function renderList() {
           <span>前低 <b>${fmtNum(swingLow)}</b> ➔ 停損 <b>${fmtNum(swingStop)}</b></span>
           ${riskBadgeHtml}
         </div>
+        ${posRowHtml}
       </div>
     `;
   }).join('');
@@ -925,44 +1095,48 @@ function selectStock(s) {
     : '';
   el('g1-sub').textContent = `近5天：投信 ${s.trust5dLots >= 0 ? '+' : ''}${fmtInt(s.trust5dLots)} 張、外資 ${s.foreign5dLots >= 0 ? '+' : ''}${fmtInt(s.foreign5dLots)} 張 ${shareNote}`;
 
-  // Gate 2: Fundamentals (Plain Chinese)
+  // Gate 2: Fundamentals (Trailing 4Q EPS + Operating Margin + Revenue YoY + Freshness)
   const isETF = /^00/.test(s.code);
   if (isETF) {
     el('g2-icon').textContent = '📦 一籃子ETF';
-    el('g2-main').textContent = 'ETF 分散投資多家公司，沒有單一公司倒閉地雷';
+    el('g2-main').textContent = 'ETF 分散投資多家公司，無單一公司財報地雷';
     el('g2-sub').textContent = `每年配息殖利率參考：${s.dividendYield ? s.dividendYield + '%' : '--'}`;
   } else {
-    el('g2-icon').textContent = s.fundamentalPass ? '✅ 有賺錢過關' : '⚠️ 營收或獲利偏弱';
-    const yoyStr = s.revYoY !== null ? `${s.revYoY > 0 ? '成長 +' : '衰退 '}${s.revYoY.toFixed(1)}%` : '無資料';
-    const epsStr = s.eps !== null ? (s.eps > 0 ? `有賺錢 (EPS ${s.eps}元)` : `虧損 (EPS ${s.eps}元)`) : '無資料';
-    el('g2-main').textContent = `生意比去年：${yoyStr}`;
-    const peStr = s.pe !== null ? `${s.pe} 倍${s.pe > 50 ? ' (偏貴)' : ''}` : '無本益比';
-    el('g2-sub').textContent = `${epsStr} ｜ 本益比：${peStr}`;
+    el('g2-icon').textContent = s.fundamentalPass ? '✅ 獲利與營益率過關' : '⚠️ 獲利或營收未過關';
+    const yoyStr = s.revYoY !== null ? `${s.revYoY > 0 ? '+' : ''}${s.revYoY.toFixed(1)}%` : '無資料';
+    const t4qStr = s.trailing4QEps !== null && s.trailing4QEps !== undefined
+      ? `近四季EPS ${s.trailing4QEps}元`
+      : (s.eps !== null ? `${s.epsPeriod || '累計'}EPS ${s.eps}元` : '無EPS');
+    const opmStr = s.opMargin !== null && s.opMargin !== undefined ? `營益率 ${s.opMargin}%` : '金融/無營益率';
+    el('g2-main').textContent = `${t4qStr} ｜ ${opmStr}`;
+    const peStr = s.pe !== null ? `PE ${s.pe}倍` : '虧損無PE';
+    const freshWarn = s.isFreshReport === false ? ' ⚠️(舊財報)' : ` (${s.epsPeriod || ''})`;
+    el('g2-sub').textContent = `月營收年增(YoY)：${yoyStr} ｜ ${peStr}${freshWarn}`;
   }
 
-  // Gate 3: 20MA (Short) or 60MA Life-Line (Mid) Signal (Plain Chinese)
+  // Gate 3: 20MA (Short) or 60MA Life-Line (Mid) Slope & MV5 Liquidity
   if (isMid) {
-    el('g3-icon').textContent = k.ma60 ? `紫色生命線 ${fmtNum(k.ma60)} 元` : '--';
+    const slp60 = k.ma60SlopeDiff ?? 0;
+    el('g3-icon').textContent = k.ma60 ? `60MA ${fmtNum(k.ma60)} (斜率 ${slp60 > 0 ? '+' : ''}${slp60})` : '--';
     el('g3-main').textContent = k.midSignalLabel || '--';
-    el('g3-sub').textContent = k.bias60 !== null && k.bias60 !== undefined
-      ? `現在股價離 60 日生命線：${k.bias60 > 0 ? '高了 +' : '低了 '}${k.bias60}%`
-      : '尚無季線資料';
+    el('g3-sub').textContent = `距季線 ${k.bias60 ?? '--'}% ｜ 5日均量(MV5) ${fmtInt(k.mv5)} 張 (今日 ${k.volRatio}x)`;
   } else {
-    el('g3-icon').textContent = k.ma20 ? `藍色月線 ${fmtNum(k.ma20)} 元` : '--';
+    const slp20 = k.ma20SlopeDiff ?? 0;
+    el('g3-icon').textContent = k.ma20 ? `20MA ${fmtNum(k.ma20)} (斜率 ${slp20 > 0 ? '+' : ''}${slp20})` : '--';
     el('g3-main').textContent = k.signalLabel;
-    el('g3-sub').textContent = k.bias20 !== null
-      ? `現在股價離藍色月線：${k.bias20 > 0 ? '高了 +' : '低了 '}${k.bias20}%`
-      : '尚無月線資料';
+    el('g3-sub').textContent = `距月線 ${k.bias20 ?? '--'}% ｜ 5日均量(MV5) ${fmtInt(k.mv5)} 張 (今日 ${k.volRatio}x)`;
   }
 
-  // Gate 4: KD + MACD Dual-Engine Ignition (Plain Chinese)
-  el('g4-icon').textContent = k.engineStatus === 'ignited'
-    ? '✅ 雙重確認點火'
-    : k.engineStatus === 'cruising'
-      ? '⚡ 溫和推進'
-      : '🧊 休息降溫';
+  // Gate 4: Taiwan 1/3 Recursive KD + MACD Resonance
+  el('g4-icon').textContent = k.kdMacdResonance
+    ? '🔥 低檔動能共振'
+    : k.engineStatus === 'ignited'
+      ? '✅ 多頭動能續強'
+      : k.engineStatus === 'cruising'
+        ? '⚡ 溫和推進'
+        : '🧊 休息降溫';
   el('g4-main').textContent = k.engineLabel || '⚡ 動力計算中';
-  el('g4-sub').textContent = k.engineDetail || `KD(${k.kdK ?? '--'}/${k.kdD ?? '--'}) ｜ MACD柱(${k.macdOsc ?? '--'})`;
+  el('g4-sub').textContent = `${k.engineDetail || ''} [三竹KD ${k.kdK ?? '--'}/${k.kdD ?? '--'}｜DIF ${k.macdDif ?? '--'} / OSC ${k.macdOsc ?? '--'}]`;
 
   const undercutBanner = s.undercutReversal && s.undercutInfo
     ? `<br><span style="color:#fde047; font-weight:700;">⚡ 加分訊號【破底翻+法人買】：</span>${s.undercutInfo.date} 盤中最低 ${fmtNum(s.undercutInfo.low)} 元跌破前20日低點(${fmtNum(s.undercutInfo.prior20Low)})後強勢收高至 ${fmtNum(s.undercutInfo.close)} 元，且當日法人轉買（投信 ${s.undercutInfo.trustLots >= 0 ? '+' : ''}${s.undercutInfo.trustLots} 張／外資 ${s.undercutInfo.foreignLots >= 0 ? '+' : ''}${s.undercutInfo.foreignLots} 張）！`
@@ -1311,57 +1485,54 @@ function renderKlineChart(s) {
   svg.addEventListener('touchmove', handleTouch, { passive: true });
 }
 
-// Step 5 Stop-Loss & Position Size Calculator
+// 【模組 4-3：建議買進張數計算器（與頂端三個欄位連動）】
 function recalcRisk() {
-  const capital = Number(el('c-capital').value) || 0;
-  const riskPct = Number(el('c-risk-pct').value) || 0;
-  const entry = Number(el('c-entry').value) || 0;
-  const stop = Number(el('c-stop').value) || 0;
+  const entry = Number(el('c-entry')?.value) || 0;
+  const stop = Number(el('c-stop')?.value) || 0;
 
-  localStorage.setItem('tw_screener_capital', String(capital));
-  localStorage.setItem('tw_screener_risk_pct', String(riskPct));
+  updateTopBarSummary();
+
+  const capital = Math.max(0, Number(el('top-capital')?.value) || 1000000);
+  const riskPct = Math.max(0, Number(el('top-risk-pct')?.value) || 1.5);
+  const maxPosPct = Math.max(0, Number(el('top-max-pos-pct')?.value) || 25);
+
+  localStorage.setItem('tw_screener_cap_v2', String(capital));
+  localStorage.setItem('tw_screener_risk_v2', String(riskPct));
+  localStorage.setItem('tw_screener_maxpos_v2', String(maxPosPct));
 
   if (capital <= 0 || entry <= 0) return;
 
-  if (stop >= entry || stop <= 0) {
-    el('r-shares').textContent = '先觀望不買';
-    el('r-lots-hint').textContent = '認賠價需低於買進價';
+  const sz = computePositionSize(entry, stop);
+  if (!sz.valid) {
+    el('r-shares').textContent = '無效停損';
+    el('r-lots-hint').textContent = '停損價須低於最新收盤價／買進價';
     el('r-cost').textContent = '--';
-    el('r-max-loss').textContent = '--';
+    el('r-max-loss').textContent = '無效停損';
     el('r-loss-pct').textContent = '';
     el('r-target').textContent = '--';
     return;
   }
 
-  const buyCostPerShare = entry * 1.001425;
-  const netSellPerShare = stop * (1 - 0.001425 - 0.003);
-  const lossPerShare = buyCostPerShare - netSellPerShare;
+  state.lastSuggestedShares = sz.shares > 0 ? sz.shares : 100;
 
-  const maxAllowedLoss = capital * (riskPct / 100);
-  const sharesByRisk = Math.floor(maxAllowedLoss / lossPerShare);
-  const sharesByCap = Math.floor(capital / buyCostPerShare);
-  const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
-  state.lastSuggestedShares = shares > 0 ? shares : 100;
-
-  const lots = Math.floor(shares / 1000);
-  const odd = shares % 1000;
-  let hint = '用券商APP選「盤中零股」買進';
-  if (lots > 0 && odd > 0) hint = `約 ${lots} 張 ＋ ${odd} 股零股`;
-  else if (lots > 0) hint = `整張買進 ${lots} 張`;
-  if (shares === sharesByCap && sharesByCap < sharesByRisk) {
-    hint += '（已達你的總本金上限）';
+  let hint = `共 ${fmtInt(sz.shares)} 股`;
+  if (sz.cappedByPos) {
+    hint += `（已受單檔最高資金上限 ${maxPosPct}% 限制）`;
+  } else {
+    hint += `（由單筆最大虧損 ${riskPct}% 風控決定）`;
   }
 
-  const settlementCash = Math.ceil(shares * buyCostPerShare);
-  const actualMaxLoss = Math.round(shares * lossPerShare);
-  const dropPct = (((entry - stop) / entry) * 100).toFixed(1);
+  const posRatio = capital > 0 ? ((sz.investAmt / capital) * 100).toFixed(1) : '0.0';
+  const lossRatio = capital > 0 ? ((sz.estLossAmt / capital) * 100).toFixed(2) : '0.00';
   const target2R = +(entry + (entry - stop) * 2).toFixed(2);
 
-  el('r-shares').textContent = `${fmtInt(shares)} 股`;
+  el('r-shares').textContent = sz.lotsText;
   el('r-lots-hint').textContent = hint;
-  el('r-cost').textContent = `${fmtInt(settlementCash)} 元`;
-  el('r-max-loss').textContent = `最多賠 ${fmtInt(actualMaxLoss)} 元`;
-  el('r-loss-pct').textContent = `跌 ${dropPct}% 時賣出（只佔你總本金 ${((actualMaxLoss / capital) * 100).toFixed(2)}%）`;
+  el('r-cost').textContent = `${fmtInt(sz.investAmt)} 元`;
+  const costPctEl = el('r-cost-pct');
+  if (costPctEl) costPctEl.textContent = `佔總操作資金 ${posRatio}%（上限 ${maxPosPct}%）`;
+  el('r-max-loss').textContent = `-${fmtInt(sz.estLossAmt)} 元`;
+  el('r-loss-pct').textContent = `佔總資金 ${lossRatio}%（每股風險含 0.6% 稅費 = ${fmtNum(sz.perShareRisk)} 元）`;
   el('r-target').textContent = `${fmtNum(target2R)} 元`;
 }
 
@@ -1530,10 +1701,17 @@ function setupSearch() {
 
 // Wire up events
 function init() {
-  const savedCap = localStorage.getItem('tw_screener_capital');
-  const savedRisk = localStorage.getItem('tw_screener_risk_pct');
-  if (savedCap) el('c-capital').value = savedCap;
-  if (savedRisk) el('c-risk-pct').value = savedRisk;
+  const savedCap = localStorage.getItem('tw_screener_cap_v2');
+  const savedRisk = localStorage.getItem('tw_screener_risk_v2');
+  const savedMaxPos = localStorage.getItem('tw_screener_maxpos_v2');
+  const savedVolB = localStorage.getItem('tw_screener_vol_b_v2');
+  const savedVolC = localStorage.getItem('tw_screener_vol_c_v2');
+  if (savedCap) el('top-capital').value = savedCap;
+  if (savedRisk) el('top-risk-pct').value = savedRisk;
+  if (savedMaxPos) el('top-max-pos-pct').value = savedMaxPos;
+  if (savedVolB) el('top-vol-breakout').value = savedVolB;
+  if (savedVolC) el('top-vol-climax').value = savedVolC;
+  updateTopBarSummary();
 
   // Short-Swing vs Mid-Term Horizon Switch
   const syncHorizonUI = () => {
@@ -1655,7 +1833,22 @@ function init() {
     if (state.selectedCode) removePosition(state.selectedCode);
   });
 
-  ['c-capital', 'c-risk-pct', 'c-entry', 'c-stop'].forEach(id => {
+  ['top-capital', 'top-risk-pct', 'top-max-pos-pct'].forEach(id => {
+    el(id).addEventListener('input', () => {
+      recalcRisk();
+      renderList();
+    });
+  });
+
+  ['top-vol-breakout', 'top-vol-climax'].forEach(id => {
+    el(id).addEventListener('input', () => {
+      localStorage.setItem('tw_screener_vol_b_v2', el('top-vol-breakout').value);
+      localStorage.setItem('tw_screener_vol_c_v2', el('top-vol-climax').value);
+      renderList();
+    });
+  });
+
+  ['c-entry', 'c-stop'].forEach(id => {
     el(id).addEventListener('input', recalcRisk);
   });
 

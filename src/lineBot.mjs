@@ -194,6 +194,11 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   const undercutLine = s.undercutReversal
     ? `⚡ 加分訊號：破底翻+法人買（${s.undercutInfo?.date || '近期'}收復前低 ${fmtNum(s.undercutInfo?.prior20Low)}）`
     : '';
+  const climaxLine = k.climaxExcluded
+    ? `🚫 爆量警示：${k.climaxExcludeReason}`
+    : k.climaxWarning
+      ? `⚠️ 爆量過熱（防隔日震盪）：今日量達5日均量 ${k.volRatio} 倍，切勿隔日開盤市價追高！`
+      : '';
   const pullWarn = marketWeather?.tsmcPullAlert
     ? `\n⚠️ 拉積盤警戒：中小型股建議縮減部位！`
     : '';
@@ -210,8 +215,9 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
     `━━━━━━━━━━━━━━`,
     `💡 大戶：${instNote}`,
     ...(undercutLine ? [undercutLine] : []),
+    ...(climaxLine ? [climaxLine] : []),
     `${engineLine}`,
-    `🏃 短波段藍線(月線)：${fmtNum(k.ma20)} 元`,
+    `🏃 短波段藍線(月線)：${fmtNum(k.ma20)} 元 (5日斜率 ${k.ma20SlopeDiff > 0 ? '+' : ''}${k.ma20SlopeDiff ?? '--'})`,
     ...(midLine ? [midLine] : []),
     `📈 看大圖表：${getAppUrl()}`
   ].join('\n');

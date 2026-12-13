@@ -48,7 +48,7 @@
         <div id="idx-card-taiex" class="idx-card idx-yellow">
           <div class="idx-top">
             <div>
-              <div class="idx-name">🏛️ 台灣加權指數（大型股風向）</div>
+              <div class="idx-name">🏛️ 台灣加權指數（TWII · 大型股風向）</div>
               <div id="taiex-price" class="idx-price">--</div>
             </div>
             <div id="taiex-badge" class="idx-light-badge">🟡 載入中</div>
@@ -65,6 +65,36 @@
             <div id="otc-badge" class="idx-light-badge">🟡 載入中</div>
           </div>
           <div id="otc-meta" class="idx-meta">正在計算 20MA / 60MA 斜率與連 3 日確認規則...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 模組 4-3 ＆ 模組 2-6：頂端建議買進張數計算器（倉位控管）＋ 量能濾網可調參數 -->
+    <section class="pos-ctrl-bar">
+      <div class="pcb-head">
+        <strong>🧮 倉位風控 ＆ 量能濾網參數（修改後下方所有個股即時自動重算張數與篩選）</strong>
+        <span id="pcb-summary" style="font-size:0.78rem; color:#93c5fd;">單筆最大可承受虧損：15,000 元 ｜ 單檔最高投入上限：250,000 元</span>
+      </div>
+      <div class="pcb-grid">
+        <div class="field">
+          <label>💰 總操作資金（元）</label>
+          <input id="top-capital" type="number" value="1000000" step="50000" min="10000" />
+        </div>
+        <div class="field">
+          <label>🛡️ 單筆最大虧損比例（%）</label>
+          <input id="top-risk-pct" type="number" value="1.5" step="0.1" min="0.2" max="10" />
+        </div>
+        <div class="field">
+          <label>📦 單檔最高資金上限（%）</label>
+          <input id="top-max-pos-pct" type="number" value="25" step="5" min="5" max="100" />
+        </div>
+        <div class="field">
+          <label>📊 起漲量能倍數（×MV5）</label>
+          <input id="top-vol-breakout" type="number" value="1.2" step="0.1" min="0.8" max="3.0" />
+        </div>
+        <div class="field">
+          <label>🔥 爆量警戒倍數（×MV5）</label>
+          <input id="top-vol-climax" type="number" value="3.0" step="0.2" min="2.0" max="5.0" />
         </div>
       </div>
     </section>
@@ -295,52 +325,44 @@
         </details>
       </div>
 
-      <!-- Card 3: Foolproof "How many shares can I buy?" Calculator -->
+      <!-- Card 3: Individual Stock Custom Position Sizing Detail (Synced with Top Bar Formula) -->
       <div class="card">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px;">
-          <strong style="font-size:0.98rem;">🧮 無腦算股數：「我有多少錢，這檔最多該買幾股？」</strong>
-          <span style="font-size:0.78rem; color:var(--muted);">輸入你的總本金，自動幫你算出最安全、不怕一次賠光光的買進股數！</span>
+          <strong style="font-size:0.98rem;">🧮 個股試算明細：「建議買進張數計算器」（已計入 0.6% 來回稅費成本）</strong>
+          <span style="font-size:0.78rem; color:var(--muted);">與頂端倉位設定連動，亦可在此微調單一股票預計買進價／停損價試算</span>
         </div>
 
-        <div class="calc-grid">
+        <div class="calc-grid" style="grid-template-columns: repeat(2, 1fr);">
           <div class="field">
-            <label>我準備拿來投資的總本金 (元)</label>
-            <input id="c-capital" type="number" value="100000" step="10000" min="1000" />
-          </div>
-          <div class="field">
-            <label>萬一看錯，這筆最多只願賠幾 % (建議 2%)</label>
-            <input id="c-risk-pct" type="number" value="2" step="0.5" min="0.5" max="10" />
-          </div>
-          <div class="field">
-            <label>預計買進價格 (已自動帶入)</label>
+            <label>預計買進價格（預設帶入最新收盤價）</label>
             <input id="c-entry" type="number" value="0" step="0.5" />
           </div>
           <div class="field">
-            <label>認賠賣出價格 (已自動帶入)</label>
+            <label>建議停損價格（預設帶入前波20日低點 × 0.985）</label>
             <input id="c-stop" type="number" value="0" step="0.5" />
           </div>
         </div>
 
         <div class="calc-results">
           <div class="res-box">
-            <div class="res-label">👉 建議你最多買幾股</div>
+            <div class="res-label">👉 最終建議買進（整張＋零股）</div>
             <div id="r-shares" class="res-val" style="color:#60a5fa;">--</div>
             <div id="r-lots-hint" style="font-size:0.75rem; color:var(--muted);">--</div>
           </div>
           <div class="res-box">
-            <div class="res-label">💰 銀行戶頭要準備多少錢</div>
+            <div class="res-label">💰 預估投入金額</div>
             <div id="r-cost" class="res-val">--</div>
-            <div style="font-size:0.75rem; color:var(--muted);">買進後第 2 天扣款（含手續費）</div>
+            <div id="r-cost-pct" style="font-size:0.75rem; color:var(--muted);">受單檔最高資金上限控管</div>
           </div>
           <div class="res-box">
-            <div class="res-label">🛡️ 萬一認賠最多只會輸多少</div>
+            <div class="res-label">🛡️ 觸及停損實際預估虧損</div>
             <div id="r-max-loss" class="res-val down">--</div>
-            <div id="r-loss-pct" style="font-size:0.75rem; color:var(--muted);">--</div>
+            <div id="r-loss-pct" style="font-size:0.75rem; color:var(--muted);">已含約 0.6% 來回手續費與證交稅</div>
           </div>
           <div class="res-box">
-            <div class="res-label">🎯 建議賺錢收割目標價</div>
+            <div class="res-label">🎯 2倍風報比參考目標價</div>
             <div id="r-target" class="res-val up">--</div>
-            <div style="font-size:0.75rem; color:var(--muted);">賺至少是賠的 2 倍（含稅費估算）</div>
+            <div style="font-size:0.75rem; color:var(--muted);">獲利期望值 ≥ 停損風險 2 倍</div>
           </div>
         </div>
       </div>

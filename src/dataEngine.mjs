@@ -165,7 +165,7 @@ async function getRecentInstitutionalHistory(targetDays = 6) {
 
 // Fetch all TWSE + TPEx fundamentals (Monthly Revenue YoY, Quarterly EPS, PE, Yield)
 async function getAllFundamentals(forceRefresh = false) {
-  const cacheKey = `fundamentals_${formatYMD(new Date()).compact}`;
+  const cacheKey = `fundamentals_v2_${formatYMD(new Date()).compact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 6 * 3600 * 1000);
     if (cached) return cached;
@@ -197,7 +197,10 @@ async function getAllFundamentals(forceRefresh = false) {
         revMoM: null,
         revMonth: '',
         eps: null,
-        epsPeriod: ''
+        epsYear: null,
+        epsQuarter: null,
+        epsPeriod: '',
+        opMargin: null
       };
     } else if (name && map[c].name === c) {
       map[c].name = String(name).trim();
@@ -232,7 +235,16 @@ async function getAllFundamentals(forceRefresh = false) {
       if (!item) continue;
       item.industry = item.industry || r['產業別'] || '';
       item.eps = parseNum(r['基本每股盈餘(元)']);
+      const yr = parseNum(r['年度']);
+      const q = parseNum(r['季別']);
+      if (yr) item.epsYear = yr;
+      if (q) item.epsQuarter = q;
       if (r['年度'] && r['季別']) item.epsPeriod = `${r['年度']}Q${r['季別']}累計`;
+      const rev = parseNum(r['營業收入']);
+      const opInc = parseNum(r['營業利益']);
+      if (rev !== null && rev > 0 && opInc !== null) {
+        item.opMargin = +((opInc / rev) * 100).toFixed(2);
+      }
     }
   }
 
@@ -263,9 +275,18 @@ async function getAllFundamentals(forceRefresh = false) {
       if (!item) continue;
       item.industry = item.industry || r['產業別'] || '';
       item.eps = parseNum(r['基本每股盈餘'] ?? r['基本每股盈餘(元)']);
-      const yr = r.Year || r['年度'];
-      const q = r['季別'];
-      if (yr && q) item.epsPeriod = `${yr}Q${q}累計`;
+      const yrRaw = r.Year || r['年度'];
+      const qRaw = r['季別'];
+      const yr = parseNum(yrRaw);
+      const q = parseNum(qRaw);
+      if (yr) item.epsYear = yr;
+      if (q) item.epsQuarter = q;
+      if (yrRaw && qRaw) item.epsPeriod = `${yrRaw}Q${qRaw}累計`;
+      const rev = parseNum(r['營業收入']);
+      const opInc = parseNum(r['營業利益']);
+      if (rev !== null && rev > 0 && opInc !== null) {
+        item.opMargin = +((opInc / rev) * 100).toFixed(2);
+      }
     }
   }
 
@@ -519,11 +540,13 @@ export async function fetchMarketWeather(forceRefresh = false) {
   return weather;
 }
 
-// Fetch 9-month daily K-line from Yahoo Finance using Dividend/Split-Adjusted Prices (還原權息價 adjclose)
-export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefresh = false) {
+// Fetch 1-year (~240 trading days, exceeding 150~200d warmup) daily K-line using Dividend/Split-Adjusted Prices (還原權息價 adjclose)
+export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefresh = false, opts = {}) {
+  const volBreakoutMult = Number(opts.volBreakoutMult) > 0 ? Number(opts.volBreakoutMult) : 1.2;
+  const volClimaxMult = Number(opts.volClimaxMult) > 0 ? Number(opts.volClimaxMult) : 3.0;
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `kline_v4_adj_${code}_${todayCompact}`;
-  if (!forceRefresh) {
+  const cacheKey = `kline_v5_adj1y_${code}_${todayCompact}`;
+  if (!forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
     const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
     if (cached) return cached;
   }
@@ -532,7 +555,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   let result = null;
   for (const sfx of suffixes) {
     try {
-      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=9mo&interval=1d`, 9000);
+      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=1y&interval=1d`, 9000);
       const r = json?.chart?.result?.[0];
       if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 5) {
         result = r;
@@ -570,7 +593,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
 
   if (bars.length < 5) return null;
 
-  // Compute MA5, MA10, MA20, MA60, VolMA5, KD(9,3,3), and MACD(12,26,9)
+  // Compute MA5, MA10, MA20, MA60, MV5 (5日均量), Taiwan 1/3 Recursive KD(9,3,3), and MACD(12,26,9)
   let prevK = 50;
   let prevD = 50;
   let ema12 = bars[0].close;
@@ -589,15 +612,18 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     bars[i].ma20 = avgClose(20);
     bars[i].ma60 = avgClose(60);
 
-    if (i >= 5) {
+    // 5日均量 MV5（單位：張 = 股 / 1000）
+    if (i >= 4) {
       let vs = 0;
-      for (let j = i - 5; j < i; j++) vs += bars[j].volumeLots;
-      bars[i].prevVolAvg5 = Math.round(vs / 5);
+      for (let j = i - 4; j <= i; j++) vs += bars[j].volumeLots;
+      bars[i].mv5 = Math.round(vs / 5);
     } else {
-      bars[i].prevVolAvg5 = bars[i].volumeLots;
+      let vs = 0;
+      for (let j = 0; j <= i; j++) vs += bars[j].volumeLots;
+      bars[i].mv5 = Math.round(vs / (i + 1));
     }
 
-    // KD (9, 3, 3)
+    // 台股券商（三竹系統）標準 1/3 遞迴 9 日 KD 公式（初始值 K=50, D=50）
     const lookStart = Math.max(0, i - 8);
     let high9 = -Infinity;
     let low9 = Infinity;
@@ -606,8 +632,9 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
       if (bars[j].low < low9) low9 = bars[j].low;
     }
     const rsv = high9 > low9 ? ((bars[i].close - low9) / (high9 - low9)) * 100 : 50;
-    const curK = i === 0 ? 50 : (2 / 3) * prevK + (1 / 3) * rsv;
-    const curD = i === 0 ? 50 : (2 / 3) * prevD + (1 / 3) * curK;
+    const curK = (2 / 3) * prevK + (1 / 3) * rsv;
+    const curD = (2 / 3) * prevD + (1 / 3) * curK;
+    bars[i].rsv = +rsv.toFixed(1);
     bars[i].k = +curK.toFixed(1);
     bars[i].d = +curD.toFixed(1);
     prevK = curK;
@@ -639,40 +666,85 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     sum5dVolLots += bars[i].volumeLots;
   }
 
-  // Evaluate KD + MACD Dual-Engine Momentum (引擎點火確認器)
-  const kdUp = last.k >= last.d;
+  // 【模組 2-4：KD ＋ MACD 動能共振邏輯】
+  // MACD 多頭動能：DIF > MACD (即 OSC > 0)，或 OSC 負值連續縮腳 (osc < 0 && osc > prev.osc && prev.osc > prev2.osc)
+  const macdOscShrinkingNeg = last.osc < 0 && last.osc > prev.osc && prev.osc > prev2.osc;
+  const macdBullMomentum = (last.dif > last.macd) || (last.osc > 0) || macdOscShrinkingNeg;
+
+  // KD 低檔（K < 50 或前日 K < 50 剛越過 50）黃金交叉或向上發散
   const kdGoldenCross = last.k >= last.d && prev.k < prev.d;
+  const kdDivergingUp = last.k > last.d && last.k > prev.k && (last.k - last.d) >= (prev.k - prev.d) - 0.1;
+  const kdInLowZone = last.k < 50 || prev.k < 50;
+  const kdLowTurnUp = kdInLowZone && (kdGoldenCross || kdDivergingUp);
+  const kdMacdResonance = macdBullMomentum && kdLowTurnUp;
+
+  const kdUp = last.k >= last.d;
   const kdHighDeadCross = last.k < last.d && prev.k >= prev.d && prev.k >= 78;
-  const macdTurningUp = last.osc > 0 || last.osc > prev.osc;
-  const macdRedGrowing = last.osc > 0 && last.osc >= prev.osc;
 
   let engineStatus = 'cruising';
   let engineLabel = '⚡ 單引擎推進中';
   let engineDetail = kdUp
-    ? `短線溫度計(K=${last.k} > D=${last.d})向上，中線推力溫和`
-    : `中線推力(MACD)尚穩，短線溫度計(K=${last.k})稍微休息`;
+    ? `KD(K=${last.k} > D=${last.d})向上，MACD(${last.osc > 0 ? '紅柱' : '綠柱'})溫和`
+    : `MACD(${last.osc > 0 ? '紅柱有撐' : '整理中'})，KD(K=${last.k})稍微休息`;
 
-  if (kdHighDeadCross) {
-    engineStatus = 'overheated_turn';
-    engineLabel = '⚠️ 衝太快降溫中';
-    engineDetail = `短線溫度計(KD=${last.k})在 80 附近剛轉弱，短線容易休息拉回，先別急著追高`;
-  } else if (kdUp && macdTurningUp && (last.k < 84 || macdRedGrowing)) {
+  if (kdMacdResonance) {
     engineStatus = 'ignited';
-    engineLabel = kdGoldenCross ? '🔥 雙引擎剛點火！' : '🔥 雙引擎全力點火';
-    engineDetail = `短線溫度計(K=${last.k} > D=${last.d})向上 ＋ 中線引擎(MACD${last.osc > 0 ? '紅柱推升' : '綠柱收斂轉強'})同步點火！`;
-  } else if (!kdUp && last.osc <= prev.osc) {
+    engineLabel = kdGoldenCross ? '🔥 KD低檔金叉＋MACD共振' : '🔥 KD低檔發散＋MACD共振';
+    engineDetail = `KD 在低檔區(K=${last.k}/D=${last.d})${kdGoldenCross ? '黃金交叉' : '向上發散'} ＋ MACD(${last.osc > 0 ? 'DIF>MACD紅柱多頭' : '綠柱連續縮腳轉強'})動能共振！`;
+  } else if (kdHighDeadCross) {
+    engineStatus = 'overheated_turn';
+    engineLabel = '⚠️ 高檔死亡交叉降溫';
+    engineDetail = `KD(K=${last.k})在 80 附近高檔轉弱，短線易震盪拉回，勿追高`;
+  } else if (macdBullMomentum && kdUp && last.k < 82) {
+    engineStatus = 'ignited';
+    engineLabel = '🔥 多頭動能續強（KD+MACD偏多）';
+    engineDetail = `MACD 多頭動能延續 ＋ KD(K=${last.k} > D=${last.d})向上推進中`;
+  } else if (!kdUp && !macdBullMomentum) {
     engineStatus = 'cooling';
-    engineLabel = '🧊 引擎休息降溫中';
-    engineDetail = `短線溫度計(K=${last.k} < D=${last.d})與中線推力都在降溫休息，等點火再買更穩`;
+    engineLabel = '🧊 動能休息降溫中';
+    engineDetail = `KD(K=${last.k} < D=${last.d})與 MACD 皆在修正休息，等低檔共振再切入更穩`;
   }
 
   const change = +(last.close - prev.close).toFixed(2);
   const changePct = prev.close > 0 ? +((change / prev.close) * 100).toFixed(2) : 0;
   const ma20 = last.ma20;
   const bias20 = ma20 ? +(((last.close - ma20) / ma20) * 100).toFixed(2) : null;
-  const volRatio = last.prevVolAvg5 > 0 ? +(last.volumeLots / last.prevVolAvg5).toFixed(2) : 1;
-  const ma20Ref3 = bars[bars.length - 4]?.ma20 ?? prev.ma20 ?? ma20;
-  const ma20Slope = (ma20 && ma20Ref3) ? +(((ma20 - ma20Ref3) / ma20Ref3) * 100).toFixed(2) : 0;
+  const mv5 = last.mv5 || last.volumeLots || 0;
+  const volRatio = mv5 > 0 ? +(last.volumeLots / mv5).toFixed(2) : 1;
+
+  // 【模組 2-3：起漲線斜率方向（強制今日均線 > 5 個交易日前均線）】
+  const ma20Ref5 = bars[bars.length - 6]?.ma20 ?? null;
+  const ma20SlopeDiff = (ma20 !== null && ma20Ref5 !== null) ? +(ma20 - ma20Ref5).toFixed(2) : 0;
+  const ma20Slope = (ma20 && ma20Ref5) ? +(((ma20 - ma20Ref5) / ma20Ref5) * 100).toFixed(2) : 0;
+  const ma20Rising = ma20SlopeDiff > 0;
+
+  // 【模組 2-6：成交量與流動性濾網（MV5 > 500張、1.2x 起漲量、3.0x 爆量出貨排除與低檔爆量警示）】
+  const liquidityPass = mv5 > 500;
+  const isRedOrUp = (last.close >= last.open) || (last.close > prev.close);
+  const volBreakoutPass = last.volumeLots > mv5 * volBreakoutMult && isRedOrUp;
+  const isVolumeClimax = mv5 > 0 && last.volumeLots > mv5 * volClimaxMult;
+
+  const hasRange = last.high > last.low;
+  const longUpperShadow = hasRange && ((last.high - last.close) / (last.high - last.low) > 0.5);
+  const blackCandle = last.close < last.open;
+  const excessiveBias20 = bias20 !== null && bias20 > 10;
+
+  let climaxExcluded = false;
+  let climaxExcludeReason = '';
+  let climaxWarning = false;
+
+  if (isVolumeClimax) {
+    if (longUpperShadow || blackCandle || excessiveBias20) {
+      climaxExcluded = true;
+      const reasons = [];
+      if (longUpperShadow) reasons.push('留長上影線(>振幅50%)');
+      if (blackCandle) reasons.push('爆量收黑K');
+      if (excessiveBias20) reasons.push(`正乖離過大(+${bias20}%)`);
+      climaxExcludeReason = `爆量 ${volRatio} 倍(${last.volumeLots}張)且${reasons.join('、')}，疑似主力出貨或短線力竭`;
+    } else {
+      climaxWarning = true;
+    }
+  }
 
   // 【功能 B：前波低點自動停損計算（過去 20 個交易日最低價 * 0.985）】
   const recent20Bars = bars.slice(-20);
@@ -697,69 +769,87 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   if (ma20 !== null) {
     const crossedRecently = (prev.ma20 && prev.close <= prev.ma20 * 1.006) || (prev2.ma20 && prev2.close < prev2.ma20);
 
-    if (last.close < ma20) {
+    if (climaxExcluded) {
+      signalType = 'climax_out';
+      signalLabel = '🚫 爆量出貨嫌疑（已剔除）';
+      signalAdvice = `${climaxExcludeReason}。依風控規則自動剔除，嚴防追高套牢！`;
+    } else if (last.close <= ma20) {
       signalType = 'below';
-      signalLabel = '❄️ 線下觀望（破線不買）';
-      signalAdvice = `股價(${last.close})壓在月線(${ma20})下方 ${bias20}%，上方有套牢賣壓。新手鐵則「線下不接刀」，若已持有且跌破前低停損(${swingStopLoss})務必出場。`;
+      signalLabel = '❄️ 線下觀望（未站上月線）';
+      signalAdvice = `股價(${last.close})未站上月線(${ma20}，乖離 ${bias20}%)，上方有套牢賣壓。新手鐵則「線下不接刀」，若已持有且跌破前低停損(${swingStopLoss})務必出場。`;
+    } else if (!ma20Rising) {
+      signalType = 'flat_ma';
+      signalLabel = '🟡 月線下彎反彈（防假突破）';
+      signalAdvice = `雖然收盤(${last.close})在月線(${ma20})之上，但月線斜率尚未翻正（較5日前 ${ma20SlopeDiff}），屬於空頭反彈撞均線，須等月線翻揚再進場！`;
     } else if (bias20 > 10) {
       signalType = 'overheated';
-      signalLabel = '⚠️ 漲太遠勿追（乖離過大）';
-      signalAdvice = `股價高出月線(${ma20})達 +${bias20}%（距前低停損風險 ${stopRiskPct}%）！離起漲點太遠追高容易套牢，建議等拉回再觀察。`;
-    } else if (crossedRecently && bias20 <= 6.8 && (last.close >= last.open || change > 0) && volRatio >= 1.15) {
+      signalLabel = '⚠️ 漲太遠勿追（乖離 >10%）';
+      signalAdvice = `股價高出上揚月線(${ma20})達 +${bias20}%（距前低停損風險 ${stopRiskPct}%）！離起漲點太遠追高容易套牢，建議等拉回再觀察。`;
+    } else if ((crossedRecently || bias20 <= 6.8) && volBreakoutPass) {
       signalType = 'buy_a';
-      signalLabel = '🔥 買點 A：帶量突破月線';
-      signalAdvice = `剛帶量站上月線(${ma20})！成交量是前5日均量的 ${volRatio} 倍。前波20日低點為 ${swingLow20} 元，建議停損設在 ${swingStopLoss} 元（風險距離 ${stopRiskPct}%）。`;
-    } else if (bias20 <= 4.0 && ma20Slope >= -0.45) {
+      signalLabel = climaxWarning ? '🔥 買點 A：低檔爆量強勢突破' : '🔥 買點 A：帶量起漲突破';
+      signalAdvice = `站穩上揚月線(${ma20}，5日斜率 +${ma20SlopeDiff})且今日成交量(${last.volumeLots}張)達 5日均量(${mv5}張)的 ${volRatio} 倍收紅！前波20日低點 ${swingLow20} 元，建議停損 ${swingStopLoss} 元（風險距離 ${stopRiskPct}%）。${climaxWarning ? '⚠️ 今日爆量逾3倍，切勿於隔日開盤直接市價追高！' : ''}`;
+    } else if (bias20 <= 4.5 && ma20Rising && isRedOrUp) {
       signalType = 'buy_b';
-      signalLabel = '🎯 買點 B：靠近月線有撐';
-      signalAdvice = `股價離月線(${ma20})僅 +${bias20}% 且守穩線上！前波20日低點 ${swingLow20} 元，建議停損價 ${swingStopLoss} 元（風險距離 ${stopRiskPct}%）。`;
+      signalLabel = '🎯 買點 B：靠近上揚月線有撐';
+      signalAdvice = `月線斜率向上(+${ma20SlopeDiff})，股價離月線(${ma20})僅 +${bias20}% 且站穩收紅！前波20日低點 ${swingLow20} 元，建議停損 ${swingStopLoss} 元（風險距離 ${stopRiskPct}%）。`;
     } else {
       signalType = 'hold';
       signalLabel = '✅ 線上續抱（多頭順風）';
-      signalAdvice = `穩穩站在月線(${ma20})上方 +${bias20}%，屬於多頭順風行進中；前波低點防守價 ${swingStopLoss} 元（距離 ${stopRiskPct}%）。`;
+      signalAdvice = `穩穩站在上揚月線(${ma20})上方 +${bias20}%，屬於多頭順風行進中；前波低點防守價 ${swingStopLoss} 元（距離 ${stopRiskPct}%）。`;
     }
   }
 
-  // Classify 60MA Mid-Term Signal (一條季線/生命線中長波段買賣點：抱 2～6 個月)
+  // Classify 60MA Mid-Term Signal (強制要求 60MA 斜率向上 > 0 且收盤站穩 60MA 之上)
   const ma60 = last.ma60;
   const bias60 = ma60 ? +(((last.close - ma60) / ma60) * 100).toFixed(2) : null;
-  const ma60Ref5 = bars[bars.length - 6]?.ma60 ?? prev.ma60 ?? ma60;
+  const ma60Ref5 = bars[bars.length - 6]?.ma60 ?? null;
+  const ma60SlopeDiff = (ma60 !== null && ma60Ref5 !== null) ? +(ma60 - ma60Ref5).toFixed(2) : 0;
   const ma60Slope = (ma60 && ma60Ref5) ? +(((ma60 - ma60Ref5) / ma60Ref5) * 100).toFixed(2) : 0;
+  const ma60Rising = ma60SlopeDiff > 0;
 
   let midSignalType = 'unknown';
   let midSignalLabel = '季線資料不足';
   let midSignalAdvice = '上市未滿一季，尚無 60 日生命線資料。';
-  let midStopLoss = +(last.close * 0.92).toFixed(2);
+  let midStopLoss = swingStopLoss;
 
   if (ma60 !== null) {
     const rawMidStop = +(ma60 * 0.975).toFixed(2);
     midStopLoss = last.close > ma60
-      ? Math.max(rawMidStop, +(last.close * 0.90).toFixed(2))
-      : +(last.close * 0.93).toFixed(2);
+      ? Math.min(swingStopLoss, Math.max(rawMidStop, +(last.close * 0.90).toFixed(2)))
+      : swingStopLoss;
 
     const crossed60Recently = (prev.ma60 && prev.close <= prev.ma60 * 1.008) || (prev2.ma60 && prev2.close < prev2.ma60);
-    const pullbackTo20InMidBull = ma60Slope > 0 && bias60 <= 13 && ma20 !== null && last.close >= ma20 && bias20 !== null && bias20 <= 3.8;
+    const pullbackTo20InMidBull = ma60Rising && bias60 <= 13 && ma20 !== null && last.close > ma20 && ma20Rising && bias20 !== null && bias20 <= 4.0;
 
-    if (last.close < ma60) {
+    if (climaxExcluded) {
+      midSignalType = 'climax_out';
+      midSignalLabel = '🚫 爆量出貨嫌疑（已剔除）';
+      midSignalAdvice = climaxExcludeReason;
+    } else if (last.close <= ma60) {
       midSignalType = 'below';
       midSignalLabel = '❄️ 跌破生命線（中線不買）';
-      midSignalAdvice = `股價(${last.close})跌在紫色季線/生命線(${ma60})下方 ${bias60}%，代表過去一季買進的人平均套牢中，中線波段務必避開！`;
+      midSignalAdvice = `股價(${last.close})未站上紫色季線/生命線(${ma60})，代表過去一季平均成本套牢中，中線波段務必避開！`;
+    } else if (!ma60Rising) {
+      midSignalType = 'flat_ma';
+      midSignalLabel = '🟡 季線尚未翻揚（防假反彈）';
+      midSignalAdvice = `股價雖在季線(${ma60})上方，但季線斜率尚未向上（較5日前 ${ma60SlopeDiff}），中線須等季線正式翻揚再布局。`;
     } else if (bias60 > 18) {
       midSignalType = 'overheated';
       midSignalLabel = '⚠️ 離季線較遠（等拉回布局）';
-      midSignalAdvice = `股價高出紫色生命線(${ma60})達 +${bias60}%！中線已漲一大段，空手建議等拉回靠近月線或季線再上車；有貨者沒破生命線可續抱。`;
-    } else if (crossed60Recently && bias60 <= 9 && (last.close >= last.open || change > 0) && ma60Slope >= -0.8) {
+      midSignalAdvice = `股價高出上揚季線(${ma60})達 +${bias60}%！中線已漲一大段，空手建議等拉回靠近月線或季線再上車；有貨者沒破生命線可續抱。`;
+    } else if (crossed60Recently && bias60 <= 9 && isRedOrUp) {
       midSignalType = 'buy_a';
-      midSignalLabel = '🐢 中線買點 A：剛站上生命線';
-      midSignalAdvice = `股價剛突破紫色60日生命線(${ma60})！中期大趨勢由弱轉強，防守線設在 ${midStopLoss} 元，適合不想天天看盤的中線布局。`;
-    } else if ((bias60 <= 7.5 && ma60Slope >= -0.35) || pullbackTo20InMidBull) {
+      midSignalLabel = '🐢 中線買點 A：站上上揚生命線';
+      midSignalAdvice = `股價突破且季線斜率向上(+${ma60SlopeDiff})！中期趨勢轉強，建議停損 ${midStopLoss} 元。`;
+    } else if ((bias60 <= 7.5 && isRedOrUp) || pullbackTo20InMidBull) {
       midSignalType = 'buy_b';
-      midSignalLabel = pullbackTo20InMidBull ? '🎯 中線買點 B：季線向上回測有撐' : '🎯 中線買點 B：靠近紫色生命線';
-      midSignalAdvice = `紫色生命線(${ma60})穩健支撐中（目前高出季線 +${bias60}%），離中線防守價(${midStopLoss} 元)很近，屬於低風險、適合抱幾個月的好位置！`;
+      midSignalLabel = pullbackTo20InMidBull ? '🎯 中線買點 B：季線向上回測有撐' : '🎯 中線買點 B：靠近上揚生命線';
+      midSignalAdvice = `紫色生命線(${ma60}，斜率 +${ma60SlopeDiff})向上支撐中（高出季線 +${bias60}%），離防守價(${midStopLoss} 元)近，適合抱波段！`;
     } else {
       midSignalType = 'hold';
       midSignalLabel = '✅ 生命線上續抱（中線順風）';
-      midSignalAdvice = `穩穩站在紫色生命線(${ma60})上方 +${bias60}%，中線多頭趨勢健康！已持有者不必被幾天小跌嚇跑，沒跌破季線前可安心抱大波段。`;
+      midSignalAdvice = `穩穩站在上揚紫色生命線(${ma60})上方 +${bias60}%，中線多頭趨勢健康！`;
     }
   }
 
@@ -767,12 +857,20 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     code,
     lastDate: last.date,
     close: last.close,
+    prevClose: prev.close,
     open: last.open,
     high: last.high,
     low: last.low,
     change,
     changePct,
     volumeLots: last.volumeLots,
+    mv5,
+    liquidityPass,
+    volBreakoutPass,
+    isVolumeClimax,
+    climaxExcluded,
+    climaxExcludeReason,
+    climaxWarning,
     sum5dVolLots,
     volRatio,
     ma5: last.ma5,
@@ -782,14 +880,22 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     kdK: last.k,
     kdD: last.d,
     macdDif: last.dif,
+    macdDea: last.macd,
     macdOsc: last.osc,
+    macdBullMomentum,
+    kdLowTurnUp,
+    kdMacdResonance,
     engineStatus,
     engineLabel,
     engineDetail,
     bias20,
     ma20Slope,
+    ma20SlopeDiff,
+    ma20Rising,
     bias60,
     ma60Slope,
+    ma60SlopeDiff,
+    ma60Rising,
     signalType,
     signalLabel,
     signalAdvice,
@@ -808,7 +914,11 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     bars: bars.slice(-90) // Last 90 trading days (~4.5 months, dividend/split-adjusted)
   };
 
-  await writeJsonCache(cacheKey, payload);
+  if (!forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
+    await writeJsonCache(cacheKey, payload);
+  } else if (forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
+    await writeJsonCache(cacheKey, payload);
+  }
   return payload;
 }
 
@@ -911,23 +1021,30 @@ function enrichStockStrategyMetrics(s) {
 
   const sig = k.signalType;
   const isETF = /^00/.test(s.code);
+  // Derive official Trailing 4-Quarter EPS from official TWSE/TPEx PE (close / PE)
+  if (!isETF && s.pe !== null && s.pe > 0 && k.close > 0) {
+    s.trailing4QEps = +(k.close / s.pe).toFixed(2);
+  } else {
+    s.trailing4QEps = null;
+  }
+
   const gate1Pass = s.trustStreak >= 2 || s.foreignStreak >= 2;
   const gate2Pass = isETF || s.fundamentalPass;
-  const gate3Buy = sig === 'buy_a' || sig === 'buy_b';
+  const gate3Buy = (sig === 'buy_a' || sig === 'buy_b') && k.liquidityPass && !k.climaxExcluded;
   s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
-  s.powerGreen = s.all3GatesPass && k.engineStatus === 'ignited';
+  s.powerGreen = s.all3GatesPass && (k.kdMacdResonance || k.engineStatus === 'ignited') && !k.stopRiskHigh;
 
-  // Mid-Term (2~6 months, 60MA + Fundamental Growth + MACD Medium Trend) metrics
+  // Mid-Term (2~6 months, 60MA Rising + Fundamental Growth + MACD Medium Trend) metrics
   const midSig = k.midSignalType;
-  const midBuy = midSig === 'buy_a' || midSig === 'buy_b';
+  const midBuy = (midSig === 'buy_a' || midSig === 'buy_b') && k.liquidityPass && !k.climaxExcluded;
   const strongGrowth = isETF
     || (s.revYoY !== null && s.revYoY >= 12)
     || (s.pe !== null && s.pe > 0 && s.pe <= 25 && (s.revYoY || 0) > 0)
     || (s.dividendYield !== null && s.dividendYield >= 3.8 && (s.revYoY || 0) > 0);
-  const midMacdBull = (k.macdDif !== undefined && k.macdDif > 0) || (k.macdOsc !== undefined && k.macdOsc > 0);
+  const midMacdBull = Boolean(k.macdBullMomentum);
 
   s.midFundStrong = gate2Pass && strongGrowth;
-  s.midTrendBull = midMacdBull && (k.ma60Slope ?? 0) >= -0.35;
+  s.midTrendBull = midMacdBull && Boolean(k.ma60Rising);
   s.midGreen = gate2Pass && midBuy && (gate1Pass || s.midFundStrong);
   s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
 
@@ -1152,6 +1269,18 @@ export async function buildScreenerData(forceRefresh = false) {
   const candidates = [];
   const searchIndex = [];
 
+  // Determine current mainstream financial statement period & revenue month to exclude stale/expired reports
+  let maxEpsKey = 0;
+  let maxRevKey = 0;
+  for (const st of allStocksMap.values()) {
+    if (st.epsYear && st.epsQuarter) {
+      const ek = st.epsYear * 10 + st.epsQuarter;
+      if (ek > maxEpsKey) maxEpsKey = ek;
+    }
+    const rk = parseNum(st.revMonth);
+    if (rk && rk > maxRevKey) maxRevKey = rk;
+  }
+
   for (const stock of allStocksMap.values()) {
     const isCommonStock = /^[1-9]\d{3}$/.test(stock.code);
     const isETF = /^00\d+[A-Z]?$/.test(stock.code);
@@ -1164,11 +1293,24 @@ export async function buildScreenerData(forceRefresh = false) {
       industry: stock.industry || (isETF ? 'ETF' : '一般股票')
     });
 
-    // Gate 2: Fundamental health check (營收年增率 > 0 且 EPS > 0)
+    // 【模組 2-5：基本面獲利確認】
+    // 1. 近四季累計 EPS > 0（證交所/櫃買官方 PE > 0 即代表近四季累計 EPS 為正）且當期累計 EPS > 0
+    // 2. 營業利益率 (opMargin) > 0（本業賺錢；金融保險業無營業利益欄位時以 EPS 與 YoY 把關）
+    // 3. 最新月營收年增率 (revYoY) > 0
+    // 4. 排除過期舊財報（財報季別不得落後市場最新季別超過 1 季、月營收不得落後超過 2 個月）
+    const epsKey = (stock.epsYear && stock.epsQuarter) ? (stock.epsYear * 10 + stock.epsQuarter) : 0;
+    const revKey = parseNum(stock.revMonth) || 0;
+    const epsFresh = maxEpsKey === 0 || (epsKey >= maxEpsKey - 1);
+    const revFresh = maxRevKey === 0 || (revKey >= maxRevKey - 2);
+    stock.isFreshReport = epsFresh && revFresh;
+
+    const trailing4QPositive = stock.pe !== null && stock.pe > 0;
+    const epsOk = stock.eps !== null && stock.eps > 0 && trailing4QPositive;
+    const opMarginOk = stock.opMargin === null ? /金融|銀行|保險|金控/.test(stock.industry || '') : stock.opMargin > 0;
     const revOk = stock.revYoY !== null && stock.revYoY > 0;
-    const epsOk = stock.eps !== null && stock.eps > 0;
     const peReasonable = stock.pe === null || (stock.pe > 0 && stock.pe <= 45);
-    stock.fundamentalPass = isETF ? true : (revOk && epsOk);
+
+    stock.fundamentalPass = isETF ? true : (stock.isFreshReport && revOk && epsOk && opMarginOk);
     stock.peWarning = stock.pe !== null && stock.pe > 50;
 
     // Gate 1 score: prioritize 投信連買 (swing trader favorite!) & 外資連買
@@ -1206,9 +1348,10 @@ export async function buildScreenerData(forceRefresh = false) {
     }
   });
 
+  // 【模組 2-6：基本流動性門檻 MV5 > 500 張，並直接剔除爆量出貨嫌疑標的（自選股則保留供查詢）】
   const enrichedStocks = topPool
-    .filter(s => s.kline && s.kline.volumeLots >= 200) // Filter out illiquid cold stocks (<200 lots/day) unless in watchlist
-    .concat(topPool.filter(s => s.kline && s.kline.volumeLots < 200 && watchlist.includes(s.code)));
+    .filter(s => s.kline && s.kline.liquidityPass && !s.kline.climaxExcluded)
+    .concat(topPool.filter(s => s.kline && (!s.kline.liquidityPass || s.kline.climaxExcluded) && watchlist.includes(s.code)));
 
   // Deduplicate & compute overall 4-Strategy SOP match rank
   const seen = new Set();
@@ -1222,13 +1365,13 @@ export async function buildScreenerData(forceRefresh = false) {
     const eng = s.kline.engineStatus;
     const gate2Pass = /^00/.test(s.code) || s.fundamentalPass;
 
-    const signalBoost = sig === 'buy_a' ? 100 : sig === 'buy_b' ? 85 : sig === 'hold' ? 40 : sig === 'overheated' ? 15 : -30;
-    const engineBoost = eng === 'ignited' ? 38 : eng === 'cruising' ? 10 : eng === 'overheated_turn' ? -18 : -15;
+    const signalBoost = sig === 'buy_a' ? 100 : sig === 'buy_b' ? 85 : sig === 'hold' ? 40 : sig === 'overheated' ? 10 : -35;
+    const resonanceBoost = s.kline.kdMacdResonance ? 48 : (eng === 'ignited' ? 30 : eng === 'cruising' ? 8 : -18);
     const whaleBoost = s.whaleLock === 'heavy' ? 42 : s.whaleLock === 'mild' ? 22 : 0;
     const undercutBoost = s.undercutReversal ? 32 : 0;
-    const riskPenalty = s.kline.stopRiskHigh ? -15 : 8;
+    const riskPenalty = s.kline.stopRiskHigh ? -18 : 8;
 
-    s.totalRankScore = +(s.instScore + signalBoost + engineBoost + whaleBoost + undercutBoost + riskPenalty + (gate2Pass ? 30 : -20)).toFixed(1);
+    s.totalRankScore = +(s.instScore + signalBoost + resonanceBoost + whaleBoost + undercutBoost + riskPenalty + (gate2Pass ? 30 : -25)).toFixed(1);
     finalStocks.push(s);
   }
 
