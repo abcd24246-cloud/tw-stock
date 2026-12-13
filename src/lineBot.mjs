@@ -6,7 +6,9 @@ import {
   buildScreenerData,
   getSingleStockDetail,
   getPositions,
-  savePositions
+  savePositions,
+  fetchMarketWeather,
+  evaluatePositionTrailing
 } from './dataEngine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -115,7 +117,7 @@ function getAppUrl() {
   return (process.env.RENDER_EXTERNAL_URL || 'https://tw-stock-fygn.onrender.com').replace(/\/$/, '');
 }
 
-export function formatSingleStockLineMsg(s) {
+export function formatSingleStockLineMsg(s, marketWeather = null) {
   const k = s.kline;
   if (!k || k.ma20 === null) {
     return `📊 ${s.code} ${s.name}\n目前收盤：${k?.close ?? '--'} 元\n🟡 上市時間較短尚無月線資料，建議先觀望。`;
@@ -133,7 +135,7 @@ export function formatSingleStockLineMsg(s) {
   let guide = [
     `⏳ 空手等跌回：${fmtNum(k.ma20)}～${fmtNum(k.ma20 * 1.04)} 元`,
     `🛑 有貨認賠線：跌破 ${fmtNum(stopPrice)} 元才賣`,
-    `🎯 有貨收割價：約 ${fmtNum(targetPrice)} 元`
+    `🎯 首波收割價：約 ${fmtNum(targetPrice)} 元`
   ].join('\n');
 
   if (sig === 'below') {
@@ -145,69 +147,97 @@ export function formatSingleStockLineMsg(s) {
     ].join('\n');
   } else if ((sig === 'buy_a' || sig === 'buy_b') && fundOk) {
     const allPass = s.trustStreak >= 2 || s.foreignStreak >= 2;
-    light = allPass
-      ? '🟢 綠燈：現在可考慮買進！（三關全過）'
-      : '🟢 綠燈：靠近藍色起漲線（買點區）';
+    const isPower = allPass && k.engineStatus === 'ignited';
+    light = isPower
+      ? '⭐ 強力綠燈：雙引擎點火＋大戶買進！'
+      : allPass
+        ? '🟢 綠燈：現在可考慮買進！（三關過關）'
+        : '🟢 綠燈：靠近藍色起漲線（買點區）';
     guide = [
       `📥 參考買進價：${fmtNum(k.close)} 元附近`,
       `🛑 認賠保命價：跌破 ${fmtNum(stopPrice)} 元立刻賣`,
-      `🎯 賺錢收割價：漲到 ${fmtNum(targetPrice)} 元可賣`
+      `🎯 首波目標價：${fmtNum(targetPrice)} 元（賺8%~15%自動啟動移動停利）`
     ].join('\n');
   } else if (!fundOk) {
     light = '🟡 黃燈：公司近期營收/獲利偏弱，先觀望';
   }
 
-  const instNote = s.trustStreak >= 2
-    ? `投信連買 ${s.trustStreak} 天`
-    : s.foreignStreak >= 2
-      ? `外資連買 ${s.foreignStreak} 天`
-      : '大戶無明顯連買';
+  const instNote = s.whaleLabel
+    ? `${s.whaleLabel} (連買${s.trustStreak}天)`
+    : s.trustStreak >= 2
+      ? `投信連買 ${s.trustStreak} 天`
+      : s.foreignStreak >= 2
+        ? `外資連買 ${s.foreignStreak} 天`
+        : '大戶無明顯連買';
+
+  const engineLine = `🚀 引擎：${k.engineLabel || '動力正常'} (KD ${k.kdK ?? '--'}/${k.kdD ?? '--'})`;
+  const weatherWarn = marketWeather?.status === 'storm'
+    ? `\n⛈️ 大盤颱風警報中：目前整個股市偏弱，想買請減半資金或先模擬練習！`
+    : '';
 
   return [
     `📊 ${s.code} ${s.name}`,
     `現價：${fmtNum(k.close)} 元 (${sign}${k.changePct.toFixed(2)}%)`,
-    `${light}`,
+    `${light}${weatherWarn}`,
     `━━━━━━━━━━━━━━`,
     guide,
     `━━━━━━━━━━━━━━`,
-    `💡 大戶：${instNote} ｜ 藍線(月線)：${fmtNum(k.ma20)} 元`,
+    `💡 大戶：${instNote}`,
+    `${engineLine}`,
+    `📏 藍線(月線)：${fmtNum(k.ma20)} 元`,
     `📈 看大圖表：${getAppUrl()}`
   ].join('\n');
 }
 
 export async function buildDailyReportText(universe, positionsInput = null) {
   const positions = Array.isArray(positionsInput) ? positionsInput : (await getPositions());
+  const w = universe.marketWeather || (await fetchMarketWeather(false));
   const lines = [
     `🚦【台股紅綠燈】收盤提醒日報`,
     `📅 資料日：${universe.latestInstDate}`,
+    `${w.headline}`,
     `━━━━━━━━━━━━━━`
   ];
 
-  // Section 1: Check user's tracked holdings / simulated positions
+  // Section 1: Check user's tracked holdings / simulated positions with Trailing Stop
   if (positions.length > 0) {
     lines.push(`🔔 你的盯盤管家（共 ${positions.length} 檔）：`);
+    let dirtyPeak = false;
     for (const p of positions) {
       let s = universe.stocks.find(x => x.code === p.code);
       if (!s) s = await getSingleStockDetail(p.code);
-      const cur = s?.kline?.close ?? p.buyPrice;
-      const ma20 = s?.kline?.ma20 ?? null;
-      const pnlPct = p.buyPrice > 0 ? (((cur - p.buyPrice) / p.buyPrice) * 100) : 0;
-      const pSign = pnlPct >= 0 ? '+' : '';
+      const trail = evaluatePositionTrailing(p, s);
+      if (trail.peakPrice > (p.peakPrice || 0)) {
+        p.peakPrice = trail.peakPrice;
+        dirtyPeak = true;
+      }
+      const cur = trail.cur;
+      const pSign = trail.pnlPct >= 0 ? '+' : '';
 
-      let alertTitle = '✅ 安全續抱（不用賣）';
-      if (p.stopPrice > 0 && cur <= p.stopPrice) {
-        alertTitle = `🚨 賣出警報！已跌破保命價 ${fmtNum(p.stopPrice)}`;
-      } else if (ma20 !== null && cur < ma20) {
-        alertTitle = `⚠️ 警戒！跌破藍線 ${fmtNum(ma20)}，留意停損`;
-      } else if (p.targetPrice > 0 && cur >= p.targetPrice) {
-        alertTitle = `🎉 恭喜達標收割價 ${fmtNum(p.targetPrice)}！`;
+      let alertTitle = trail.trailingMode === 'breakeven'
+        ? `🛡️ 安全續抱（防守線已自動墊高至保本 ${fmtNum(trail.effectiveStop)} 元）`
+        : `✅ 安全續抱（防守線 ${fmtNum(trail.effectiveStop)} 元）`;
+
+      if (trail.alertType === 'trailing_take_profit') {
+        alertTitle = `💰 移動停利收割警報！自高點 ${fmtNum(trail.peakPrice)} 拉回跌破保底線 ${fmtNum(trail.effectiveStop)}，建議獲利入袋！`;
+      } else if (trail.alertType === 'stop_loss') {
+        alertTitle = `🚨 賣出警報！已跌破保命價 ${fmtNum(trail.effectiveStop)}`;
+      } else if (trail.alertType === 'below_ma20') {
+        alertTitle = `⚠️ 警戒！跌破藍線 ${fmtNum(trail.ma20)}，留意停損 ${fmtNum(trail.effectiveStop)}`;
+      } else if (trail.alertType === 'trailing_riding') {
+        alertTitle = `🎢 移動停利護航中！保底獲利線已自動墊高至 ${fmtNum(trail.effectiveStop)} 元，沒破繼續賺大波段！`;
+      } else if (trail.alertType === 'target_hit') {
+        alertTitle = `🎉 恭喜達標 ${fmtNum(trail.targetPrice)}！（可先收割一半，保底線已墊高至 ${fmtNum(trail.effectiveStop)}）`;
       }
 
       lines.push(
         `• ${p.code} ${s?.name || p.name}${p.isSim ? '(模擬)' : ''}\n` +
         `  ${alertTitle}\n` +
-        `  買價 ${fmtNum(p.buyPrice)} ➔ 現價 ${fmtNum(cur)} (${pSign}${pnlPct.toFixed(1)}%)`
+        `  買價 ${fmtNum(p.buyPrice)} ➔ 現價 ${fmtNum(cur)} (${pSign}${trail.pnlPct.toFixed(1)}%)`
       );
+    }
+    if (dirtyPeak && !Array.isArray(positionsInput)) {
+      await savePositions(positions).catch(() => {});
     }
     lines.push(`━━━━━━━━━━━━━━`);
   } else {
@@ -215,24 +245,32 @@ export async function buildDailyReportText(universe, positionsInput = null) {
     lines.push(`━━━━━━━━━━━━━━`);
   }
 
-  // Section 2: Today's Green-Light Buy Candidates
-  const greenList = universe.stocks.filter(s => {
-    if (!s.kline || (!s.fundamentalPass && !/^00/.test(s.code))) return false;
-    const sig = s.kline.signalType;
-    return (s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b');
-  }).slice(0, 5);
+  // Section 2: Today's Green-Light Buy Candidates (prioritize ⭐ Power Green & 🐋 Whale Lock)
+  const greenList = universe.stocks
+    .filter(s => {
+      if (!s.kline || (!s.fundamentalPass && !/^00/.test(s.code))) return false;
+      const sig = s.kline.signalType;
+      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b');
+    })
+    .sort((a, b) => (Number(Boolean(b.powerGreen)) - Number(Boolean(a.powerGreen))) || (b.totalRankScore - a.totalRankScore))
+    .slice(0, 5);
 
   if (greenList.length === 0) {
-    lines.push(`🟢 今日現在可買清單：\n今天剛好沒有「三關全過」的綠燈買點股，空手忍住不亂買就是保護本金！`);
+    lines.push(`🟢 今日現在可買清單：\n今天剛好沒有過關的綠燈買點股，空手忍住不亂買就是保護本金！`);
   } else {
     lines.push(`🟢 今日「現在可買」綠燈精選（前 ${greenList.length} 檔）：`);
     for (const s of greenList) {
       const k = s.kline;
       const stopP = k.suggestedStopLoss;
       const targetP = +(k.close + Math.max(k.close - stopP, k.close * 0.03) * 2).toFixed(2);
+      const star = s.powerGreen ? '⭐強力綠燈 ' : '🟢 ';
+      const tags = [
+        s.whaleLabel || '',
+        k.engineStatus === 'ignited' ? '🔥雙引擎' : ''
+      ].filter(Boolean).join('・');
       lines.push(
-        `• ${s.code} ${s.name}（現價 ${fmtNum(k.close)} 元）\n` +
-        `  🛑跌破 ${fmtNum(stopP)} 賣 ／ 🎯目標 ${fmtNum(targetP)}`
+        `• ${star}${s.code} ${s.name}（現價 ${fmtNum(k.close)} 元）${tags ? `\n  [${tags}]` : ''}\n` +
+        `  🛑跌破 ${fmtNum(stopP)} 賣 ／ 🎯首波 ${fmtNum(targetP)}`
       );
     }
   }
@@ -273,6 +311,19 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
+      if (['天氣', '大盤'].includes(text)) {
+        const w = await fetchMarketWeather(false);
+        const sign = w.change > 0 ? '+' : '';
+        await sendLineReply(
+          ev.replyToken,
+          `${w.headline}\n━━━━━━━━━━━━━━\n` +
+          `📊 指數：${fmtNum(w.close, 0)} (${sign}${w.changePct.toFixed(2)}%)\n` +
+          `📏 月線：${fmtNum(w.ma20, 0)} ／ 季線：${fmtNum(w.ma60, 0)}\n\n` +
+          `💡 白話建議：\n${w.summary}`
+        );
+        continue;
+      }
+
       if (['選股', '綠燈', '日報', '推薦'].includes(text)) {
         const universe = await buildScreenerData(false);
         const report = await buildDailyReportText(universe);
@@ -309,6 +360,7 @@ export async function handleLineWebhookEvents(events = []) {
           code: stock.code,
           name: stock.name,
           buyPrice,
+          peakPrice: Math.max(buyPrice, stock.kline.close),
           shares: 100,
           stopPrice,
           targetPrice,
@@ -350,14 +402,14 @@ export async function handleLineWebhookEvents(events = []) {
       if (exact) {
         const stock = await getSingleStockDetail(exact.code);
         if (stock) {
-          await sendLineReply(ev.replyToken, formatSingleStockLineMsg(stock));
+          await sendLineReply(ev.replyToken, formatSingleStockLineMsg(stock, universe.marketWeather));
           continue;
         }
       }
 
       await sendLineReply(
         ev.replyToken,
-        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號或股名（如：2330、鴻海、0050）\n• 「選股」看今日綠燈可買股\n• 「持股」看你的賣出提醒\n• 「ID」查詢你的 LINE_USER_ID`
+        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號或股名（如：2330、鴻海、0050）\n• 「選股」看今日⭐強力綠燈股\n• 「天氣」看今日台股大盤天氣\n• 「持股」看你的移動停利提醒`
       );
     }
   }

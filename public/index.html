@@ -28,8 +28,16 @@
     </div>
   </header>
 
-  <!-- Top Automatic Buy/Sell Alert Butler -->
+  <!-- Top Market Weather Filter + Automatic Buy/Sell Alert Butler -->
   <div class="butler-wrap">
+    <section id="weather-banner" class="weather-banner weather-sunny">
+      <div class="wb-main">
+        <div id="weather-headline" class="wb-headline">🌤️ 正在檢查今日台股大盤天氣...</div>
+        <div id="weather-summary" class="wb-summary">出海捕魚前先看有沒有颱風：系統正在比對台股大盤指數與月線、季線位置...</div>
+      </div>
+      <div id="weather-meta" class="wb-meta">--</div>
+    </section>
+
     <section class="butler-card">
       <div class="butler-header">
         <div>
@@ -58,8 +66,9 @@
 
       <div class="filter-tabs">
         <button data-tab="sop_buy" class="tab-pill active">🟢 現在可買清單</button>
+        <button data-tab="power_green" class="tab-pill">⭐ 雙引擎強力綠燈</button>
+        <button data-tab="whale_lock" class="tab-pill">🐋 投信重金包場</button>
         <button data-tab="all" class="tab-pill">🔥 大戶正在買</button>
-        <button data-tab="trust" class="tab-pill">🏦 投信連買</button>
         <button data-tab="wait_pullback" class="tab-pill">🟡 漲太高(等降價)</button>
         <button data-tab="watchlist" class="tab-pill">⭐ 自選 ＆ 持股</button>
       </div>
@@ -160,14 +169,14 @@
           </div>
         </div>
 
-        <!-- Collapsible or clean 3-Gate Plain-Language Explanation -->
+        <!-- Collapsible 4-Gate Plain-Language Explanation -->
         <details style="margin-top:12px;">
           <summary style="cursor:pointer; font-size:0.84rem; color:#93c5fd; font-weight:600;">
-            🔍 點我看原因：為什麼系統給這個燈號？（三關白話體檢表）
+            🔍 點我看原因：為什麼系統給這個燈號？（四大策略白話體檢表）
           </summary>
           <div class="gates-grid">
             <div class="gate-box">
-              <div class="gate-title"><span>1. 大戶有沒有在買？</span><span id="g1-icon">--</span></div>
+              <div class="gate-title"><span>1. 大戶有沒有重金包場？</span><span id="g1-icon">--</span></div>
               <div id="g1-main" class="gate-main">--</div>
               <div id="g1-sub" class="gate-sub">--</div>
             </div>
@@ -177,9 +186,14 @@
               <div id="g2-sub" class="gate-sub">--</div>
             </div>
             <div class="gate-box">
-              <div class="gate-title"><span>3. 現在價格算貴嗎？</span><span id="g3-icon">--</span></div>
+              <div class="gate-title"><span>3. 現在價格靠近起漲線嗎？</span><span id="g3-icon">--</span></div>
               <div id="g3-main" class="gate-main">--</div>
               <div id="g3-sub" class="gate-sub">--</div>
+            </div>
+            <div class="gate-box">
+              <div class="gate-title"><span>4. 上漲引擎點火了嗎？(KD+MACD)</span><span id="g4-icon">--</span></div>
+              <div id="g4-main" class="gate-main">--</div>
+              <div id="g4-sub" class="gate-sub">--</div>
             </div>
           </div>
           <div id="d-advice" class="advice-banner"></div>

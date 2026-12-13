@@ -268,10 +268,110 @@ async function getAllFundamentals(forceRefresh = false) {
   return map;
 }
 
-// Fetch 4-month daily K-line from Yahoo Finance (.TW for TWSE, .TWO for TPEX) and compute 5/20/60MA + Signal
+// Fetch Taiwan Weighted Index (^TWII) to determine overall Market Weather (大盤濾網)
+export async function fetchMarketWeather(forceRefresh = false) {
+  const todayCompact = formatYMD(new Date()).compact;
+  const cacheKey = `market_weather_${todayCompact}`;
+  if (!forceRefresh) {
+    const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
+    if (cached) return cached;
+  }
+
+  const symbols = ['%5ETWII', '0050.TW'];
+  let result = null;
+  let usedSymbol = '^TWII';
+  for (const sym of symbols) {
+    try {
+      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=6mo&interval=1d`, 9000);
+      const r = json?.chart?.result?.[0];
+      if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 20) {
+        result = r;
+        usedSymbol = sym === '%5ETWII' ? '^TWII' : '0050';
+        break;
+      }
+    } catch {}
+  }
+
+  if (!result) {
+    return {
+      status: 'cloudy',
+      icon: '⛅',
+      headline: '⛅ 今日台股大盤天氣：資料載入中（請先看個股紅綠燈）',
+      summary: '暫時無法取得大盤指數，挑選股票時請嚴格遵守保命停損價。',
+      close: null,
+      change: 0,
+      changePct: 0,
+      ma20: null,
+      ma60: null
+    };
+  }
+
+  const ts = result.timestamp || [];
+  const q = result.indicators?.quote?.[0] || {};
+  const closes = [];
+  let lastDate = '';
+  for (let i = 0; i < ts.length; i++) {
+    const c = q.close?.[i];
+    if (c == null) continue;
+    closes.push(+c.toFixed(2));
+    lastDate = formatYMD(new Date(ts[i] * 1000)).iso;
+  }
+
+  const avgTail = (n) => {
+    if (closes.length < n) return null;
+    let s = 0;
+    for (let i = closes.length - n; i < closes.length; i++) s += closes[i];
+    return +(s / n).toFixed(2);
+  };
+
+  const close = closes[closes.length - 1];
+  const prevClose = closes[closes.length - 2] || close;
+  const change = +(close - prevClose).toFixed(2);
+  const changePct = prevClose > 0 ? +(((change) / prevClose) * 100).toFixed(2) : 0;
+  const ma20 = avgTail(20);
+  const ma60 = avgTail(60);
+  const unit = usedSymbol === '^TWII' ? '點' : '元';
+  const nameLabel = usedSymbol === '^TWII' ? '台股大盤指數' : '台灣50指數(0050)';
+
+  let status = 'sunny';
+  let icon = '☀️';
+  let headline = '☀️ 今日台股天氣：大晴天（市場順風，綠燈好股可安心挑選）';
+  let summary = `${nameLabel}目前 ${close.toLocaleString('zh-TW')} ${unit}，穩站在月線（${ma20?.toLocaleString('zh-TW') ?? '--'}）與季線（${ma60?.toLocaleString('zh-TW') ?? '--'}）之上！大環境健康，挑到「⭐強力綠燈」可照計畫布局。`;
+
+  if (ma20 !== null && ma60 !== null) {
+    if (close < ma20 && close < ma60) {
+      status = 'storm';
+      icon = '⛈️';
+      headline = '⛈️ 今日台股天氣：颱風警報！（整個股市走弱，建議少買多看）';
+      summary = `${nameLabel}（${close.toLocaleString('zh-TW')} ${unit}）已跌破月線（${ma20.toLocaleString('zh-TW')}）與季線（${ma60.toLocaleString('zh-TW')}）！大盤正在颳颱風時，好股票也容易被拖下水，建議先忍住別亂買、或只用平時一半資金小試！`;
+    } else if (close < ma20 || close < ma60) {
+      status = 'cloudy';
+      icon = '⛅';
+      headline = '⛅ 今日台股天氣：多雲震盪（只挑「⭐雙重確認綠燈」小量買）';
+      summary = `${nameLabel}（${close.toLocaleString('zh-TW')} ${unit}）正在月線（${ma20.toLocaleString('zh-TW')}）與季線（${ma60.toLocaleString('zh-TW')}）之間拔河整理，建議只挑有「🔥雙引擎點火」的強力綠燈股，不追高！`;
+    }
+  }
+
+  const weather = {
+    status,
+    icon,
+    headline,
+    summary,
+    lastDate,
+    close,
+    change,
+    changePct,
+    ma20,
+    ma60
+  };
+  await writeJsonCache(cacheKey, weather);
+  return weather;
+}
+
+// Fetch 6-month daily K-line from Yahoo Finance and compute 5/10/20/60MA + KD(9,3,3) + MACD(12,26,9) + Signal
 export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `kline_${code}_${todayCompact}`;
+  const cacheKey = `kline_v2_${code}_${todayCompact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
     if (cached) return cached;
@@ -281,7 +381,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   let result = null;
   for (const sfx of suffixes) {
     try {
-      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=5mo&interval=1d`, 9000);
+      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=6mo&interval=1d`, 9000);
       const r = json?.chart?.result?.[0];
       if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 5) {
         result = r;
@@ -311,7 +411,13 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
 
   if (bars.length < 5) return null;
 
-  // Compute MA5, MA20, MA60, VolMA5
+  // Compute MA5, MA10, MA20, MA60, VolMA5, KD(9,3,3), and MACD(12,26,9)
+  let prevK = 50;
+  let prevD = 50;
+  let ema12 = bars[0].close;
+  let ema26 = bars[0].close;
+  let dea = 0;
+
   for (let i = 0; i < bars.length; i++) {
     const avgClose = (n) => {
       if (i < n - 1) return null;
@@ -320,6 +426,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
       return +(s / n).toFixed(2);
     };
     bars[i].ma5 = avgClose(5);
+    bars[i].ma10 = avgClose(10);
     bars[i].ma20 = avgClose(20);
     bars[i].ma60 = avgClose(60);
 
@@ -330,11 +437,75 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     } else {
       bars[i].prevVolAvg5 = bars[i].volumeLots;
     }
+
+    // KD (9, 3, 3)
+    const lookStart = Math.max(0, i - 8);
+    let high9 = -Infinity;
+    let low9 = Infinity;
+    for (let j = lookStart; j <= i; j++) {
+      if (bars[j].high > high9) high9 = bars[j].high;
+      if (bars[j].low < low9) low9 = bars[j].low;
+    }
+    const rsv = high9 > low9 ? ((bars[i].close - low9) / (high9 - low9)) * 100 : 50;
+    const curK = i === 0 ? 50 : (2 / 3) * prevK + (1 / 3) * rsv;
+    const curD = i === 0 ? 50 : (2 / 3) * prevD + (1 / 3) * curK;
+    bars[i].k = +curK.toFixed(1);
+    bars[i].d = +curD.toFixed(1);
+    prevK = curK;
+    prevD = curD;
+
+    // MACD (12, 26, 9)
+    if (i === 0) {
+      ema12 = bars[0].close;
+      ema26 = bars[0].close;
+      dea = 0;
+    } else {
+      ema12 = ema12 * (11 / 13) + bars[i].close * (2 / 13);
+      ema26 = ema26 * (25 / 27) + bars[i].close * (2 / 27);
+    }
+    const dif = ema12 - ema26;
+    dea = i === 0 ? dif : dea * (8 / 10) + dif * (2 / 10);
+    const osc = dif - dea;
+    bars[i].dif = +dif.toFixed(3);
+    bars[i].macd = +dea.toFixed(3);
+    bars[i].osc = +osc.toFixed(3);
   }
 
   const last = bars[bars.length - 1];
   const prev = bars[bars.length - 2] || last;
   const prev2 = bars[bars.length - 3] || prev;
+
+  let sum5dVolLots = 0;
+  for (let i = Math.max(0, bars.length - 5); i < bars.length; i++) {
+    sum5dVolLots += bars[i].volumeLots;
+  }
+
+  // Evaluate KD + MACD Dual-Engine Momentum (引擎點火確認器)
+  const kdUp = last.k >= last.d;
+  const kdGoldenCross = last.k >= last.d && prev.k < prev.d;
+  const kdHighDeadCross = last.k < last.d && prev.k >= prev.d && prev.k >= 78;
+  const macdTurningUp = last.osc > 0 || last.osc > prev.osc;
+  const macdRedGrowing = last.osc > 0 && last.osc >= prev.osc;
+
+  let engineStatus = 'cruising';
+  let engineLabel = '⚡ 單引擎推進中';
+  let engineDetail = kdUp
+    ? `短線溫度計(K=${last.k} > D=${last.d})向上，中線推力溫和`
+    : `中線推力(MACD)尚穩，短線溫度計(K=${last.k})稍微休息`;
+
+  if (kdHighDeadCross) {
+    engineStatus = 'overheated_turn';
+    engineLabel = '⚠️ 衝太快降溫中';
+    engineDetail = `短線溫度計(KD=${last.k})在 80 附近剛轉弱，短線容易休息拉回，先別急著追高`;
+  } else if (kdUp && macdTurningUp && (last.k < 84 || macdRedGrowing)) {
+    engineStatus = 'ignited';
+    engineLabel = kdGoldenCross ? '🔥 雙引擎剛點火！' : '🔥 雙引擎全力點火';
+    engineDetail = `短線溫度計(K=${last.k} > D=${last.d})向上 ＋ 中線引擎(MACD${last.osc > 0 ? '紅柱推升' : '綠柱收斂轉強'})同步點火！`;
+  } else if (!kdUp && last.osc <= prev.osc) {
+    engineStatus = 'cooling';
+    engineLabel = '🧊 引擎休息降溫中';
+    engineDetail = `短線溫度計(K=${last.k} < D=${last.d})與中線推力都在降溫休息，等點火再買更穩`;
+  }
 
   const change = +(last.close - prev.close).toFixed(2);
   const changePct = prev.close > 0 ? +((change / prev.close) * 100).toFixed(2) : 0;
@@ -392,10 +563,18 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     change,
     changePct,
     volumeLots: last.volumeLots,
+    sum5dVolLots,
     volRatio,
     ma5: last.ma5,
+    ma10: last.ma10,
     ma20,
     ma60: last.ma60,
+    kdK: last.k,
+    kdD: last.d,
+    macdOsc: last.osc,
+    engineStatus,
+    engineLabel,
+    engineDetail,
     bias20,
     ma20Slope,
     signalType,
@@ -461,16 +640,125 @@ export async function savePositions(list) {
   return clean;
 }
 
-// Build complete 3-gate stock screener universe
+// Enrich a stock with Whale Lock Ratio (投信包場比例 %) and Dual-Engine Power Green flag
+function enrichStockStrategyMetrics(s) {
+  const k = s.kline;
+  if (!k) return s;
+
+  const todayVol = k.volumeLots || 0;
+  const sum5dVol = k.sum5dVolLots || (todayVol * 5);
+  s.trustTodaySharePct = todayVol > 0 && s.trustTodayLots > 0
+    ? +((s.trustTodayLots / todayVol) * 100).toFixed(1)
+    : 0;
+  s.trust5dSharePct = sum5dVol > 0 && s.trust5dLots > 0
+    ? +((s.trust5dLots / sum5dVol) * 100).toFixed(1)
+    : 0;
+
+  if (s.trustStreak >= 2 && (s.trustTodaySharePct >= 3.0 || s.trust5dSharePct >= 2.5)) {
+    s.whaleLock = 'heavy';
+    const pct = Math.max(s.trustTodaySharePct, s.trust5dSharePct);
+    s.whaleLabel = `🐋 投信重金包場 ${pct}%`;
+  } else if (s.trustStreak >= 2 && (s.trustTodaySharePct >= 1.2 || s.trust5dSharePct >= 1.2)) {
+    s.whaleLock = 'mild';
+    const pct = Math.max(s.trustTodaySharePct, s.trust5dSharePct);
+    s.whaleLabel = `🏦 投信認養 ${pct}%`;
+  } else {
+    s.whaleLock = 'none';
+    s.whaleLabel = '';
+  }
+
+  const sig = k.signalType;
+  const isETF = /^00/.test(s.code);
+  const gate1Pass = s.trustStreak >= 2 || s.foreignStreak >= 2;
+  const gate2Pass = isETF || s.fundamentalPass;
+  const gate3Buy = sig === 'buy_a' || sig === 'buy_b';
+  s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
+  s.powerGreen = s.all3GatesPass && k.engineStatus === 'ignited';
+  return s;
+}
+
+// Shared Trailing-Stop (移動停利：賺錢自動墊高保底線) evaluator for Server & LINE Bot
+export function evaluatePositionTrailing(p, stock) {
+  const cur = stock?.kline?.close ?? p.buyPrice;
+  const ma20 = stock?.kline?.ma20 ?? null;
+  const bars = stock?.kline?.bars || [];
+  const buyDate = p.buyDate || '2000-01-01';
+
+  let peakPrice = Math.max(Number(p.buyPrice) || 0, Number(p.peakPrice) || 0, cur);
+  for (const b of bars) {
+    if (b.date >= buyDate && b.high > peakPrice) {
+      peakPrice = b.high;
+    }
+  }
+
+  const buyPrice = Number(p.buyPrice) || cur;
+  const baseStop = Number(p.stopPrice) || +(buyPrice * 0.95).toFixed(2);
+  const targetPrice = Number(p.targetPrice) || +(buyPrice * 1.1).toFixed(2);
+  const peakGainPct = buyPrice > 0 ? ((peakPrice - buyPrice) / buyPrice) * 100 : 0;
+  const pnlPct = buyPrice > 0 ? ((cur - buyPrice) / buyPrice) * 100 : 0;
+
+  let trailingMode = 'none'; // 'none' | 'breakeven' | 'trailing'
+  let effectiveStop = baseStop;
+  let trailingNote = '';
+
+  if (peakGainPct >= 15) {
+    // Big winner (+15% or more): lock in max(7% below peak, 55% of peak profit)
+    const pull7 = +(peakPrice * 0.93).toFixed(2);
+    const lock55 = +(buyPrice + (peakPrice - buyPrice) * 0.55).toFixed(2);
+    const raised = Math.max(baseStop, pull7, lock55);
+    if (raised > baseStop) {
+      trailingMode = 'trailing';
+      effectiveStop = raised;
+      const lockedPct = (((effectiveStop - buyPrice) / buyPrice) * 100).toFixed(1);
+      trailingNote = `🎢 移動停利已啟動！最高漲到 ${peakPrice} 元，保底線已自動墊高到 ${effectiveStop} 元（至少鎖住 +${lockedPct}% 獲利）`;
+    }
+  } else if (peakGainPct >= 8) {
+    // Mild winner (+8%~15%): raise stop to breakeven +1.2% so winner never turns into a loss!
+    const breakevenPlus = +(buyPrice * 1.012).toFixed(2);
+    if (breakevenPlus > baseStop) {
+      trailingMode = 'breakeven';
+      effectiveStop = breakevenPlus;
+      trailingNote = `🛡️ 保本鎖利已啟動！曾漲到 ${peakPrice} 元，防守線已自動墊高到成本之上（${effectiveStop} 元），這筆不怕賠錢了！`;
+    }
+  }
+
+  let alertType = 'safe_hold';
+  if (effectiveStop > 0 && cur <= effectiveStop) {
+    alertType = trailingMode !== 'none' && effectiveStop > buyPrice ? 'trailing_take_profit' : 'stop_loss';
+  } else if (ma20 !== null && cur < ma20 && trailingMode === 'none') {
+    alertType = 'below_ma20';
+  } else if (trailingMode === 'trailing') {
+    alertType = 'trailing_riding';
+  } else if (targetPrice > 0 && cur >= targetPrice) {
+    alertType = 'target_hit';
+  }
+
+  return {
+    cur,
+    ma20,
+    peakPrice,
+    peakGainPct,
+    pnlPct,
+    baseStop,
+    effectiveStop,
+    targetPrice,
+    trailingMode,
+    trailingNote,
+    alertType
+  };
+}
+
+// Build complete 3-gate + 4-strategy stock screener universe
 export async function buildScreenerData(forceRefresh = false) {
   if (!forceRefresh && universeCache && Date.now() - lastBuildTime < 15 * 60 * 1000) {
     return universeCache;
   }
 
-  const [instDays, fundamentals, watchlist] = await Promise.all([
+  const [instDays, fundamentals, watchlist, marketWeather] = await Promise.all([
     getRecentInstitutionalHistory(6),
     getAllFundamentals(forceRefresh),
-    getWatchlist()
+    getWatchlist(),
+    fetchMarketWeather(forceRefresh)
   ]);
 
   const latestInstDate = instDays[0]?.date || '未知';
@@ -609,7 +897,7 @@ export async function buildScreenerData(forceRefresh = false) {
     return b.instScore - a.instScore;
   });
 
-  const topPool = candidates.slice(0, 75);
+  const topPool = candidates.slice(0, 90);
 
   await mapConcurrent(topPool, 10, async (stock) => {
     const kline = await fetchStockKlineAndSignal(stock.code, stock.market, forceRefresh);
@@ -622,21 +910,23 @@ export async function buildScreenerData(forceRefresh = false) {
     .filter(s => s.kline && s.kline.volumeLots >= 200) // Filter out illiquid cold stocks (<200 lots/day) unless in watchlist
     .concat(topPool.filter(s => s.kline && s.kline.volumeLots < 200 && watchlist.includes(s.code)));
 
-  // Deduplicate & compute overall 3-Gate SOP match rank
+  // Deduplicate & compute overall 4-Strategy SOP match rank
   const seen = new Set();
   const finalStocks = [];
   for (const s of enrichedStocks) {
     if (seen.has(s.code)) continue;
     seen.add(s.code);
 
+    enrichStockStrategyMetrics(s);
     const sig = s.kline.signalType;
-    const gate1Pass = s.trustStreak >= 2 || s.foreignStreak >= 2;
-    const gate2Pass = s.fundamentalPass;
-    const gate3Buy = sig === 'buy_a' || sig === 'buy_b';
-    s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
+    const eng = s.kline.engineStatus;
+    const gate2Pass = /^00/.test(s.code) || s.fundamentalPass;
 
     const signalBoost = sig === 'buy_a' ? 100 : sig === 'buy_b' ? 85 : sig === 'hold' ? 40 : sig === 'overheated' ? 15 : -30;
-    s.totalRankScore = s.instScore + signalBoost + (gate2Pass ? 30 : -20);
+    const engineBoost = eng === 'ignited' ? 38 : eng === 'cruising' ? 10 : eng === 'overheated_turn' ? -18 : -15;
+    const whaleBoost = s.whaleLock === 'heavy' ? 42 : s.whaleLock === 'mild' ? 22 : 0;
+
+    s.totalRankScore = +(s.instScore + signalBoost + engineBoost + whaleBoost + (gate2Pass ? 30 : -20)).toFixed(1);
     finalStocks.push(s);
   }
 
@@ -648,6 +938,7 @@ export async function buildScreenerData(forceRefresh = false) {
     latestInstDate,
     instDates: instDays.map(d => d.date),
     totalScanned: searchIndex.length,
+    marketWeather,
     stocks: finalStocks,
     allStocksMap,
     searchIndex
@@ -668,7 +959,6 @@ export async function getSingleStockDetail(code) {
   }
   if (!base.kline) return null;
 
-  const sig = base.kline.signalType;
-  base.all3GatesPass = (base.trustStreak >= 2 || base.foreignStreak >= 2) && base.fundamentalPass && (sig === 'buy_a' || sig === 'buy_b');
+  enrichStockStrategyMetrics(base);
   return base;
 }
