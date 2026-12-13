@@ -129,20 +129,62 @@ function evaluatePositionClient(p, s) {
   };
 }
 
-function renderWeatherBanner() {
-  const banner = el('weather-banner');
-  const w = state.marketWeather;
-  if (!banner || !w) return;
+function renderDateGuard(latestPriceDate, latestInstDate) {
+  const pEl = el('dg-price-date');
+  const iEl = el('dg-inst-date');
+  const hintEl = el('dg-sync-hint');
+  if (pEl) pEl.textContent = latestPriceDate || '--';
+  if (iEl) iEl.textContent = latestInstDate || '--';
+  if (hintEl) {
+    if (latestPriceDate && latestInstDate && latestPriceDate === latestInstDate) {
+      hintEl.textContent = '✅ 股價與法人籌碼皆已同步至最新交易日';
+      hintEl.style.color = '#86efac';
+    } else {
+      hintEl.textContent = '⏳ 股價與法人日期不同步（盤中或法人盤後資料尚未出爐）';
+      hintEl.style.color = '#fde047';
+    }
+  }
+}
 
-  banner.className = `weather-banner weather-${w.status || 'sunny'}`;
-  el('weather-headline').textContent = w.headline;
-  el('weather-summary').textContent = w.summary;
-  if (w.close) {
-    const sign = w.change > 0 ? '▲ +' : w.change < 0 ? '▼ ' : '';
-    const cls = w.change > 0 ? 'up' : w.change < 0 ? 'down' : 'flat';
-    el('weather-meta').innerHTML = `大盤 <b>${fmtNum(w.close, 0)}</b> <span class="${cls}">(${sign}${w.changePct.toFixed(2)}%)</span><br><span style="font-size:0.73rem; color:var(--muted); font-weight:500;">月線 ${fmtNum(w.ma20, 0)} ／ 季線 ${fmtNum(w.ma60, 0)}</span>`;
+function renderSingleIndexCard(prefix, idxData, digits = 2) {
+  const card = el(`idx-card-${prefix}`);
+  const priceEl = el(`${prefix}-price`);
+  const badgeEl = el(`${prefix}-badge`);
+  const metaEl = el(`${prefix}-meta`);
+  if (!card || !idxData) return;
+
+  const light = idxData.light || 'yellow';
+  card.className = `idx-card idx-${light}`;
+  badgeEl.textContent = idxData.lightLabel || '🟡 黃燈（盤整）';
+  badgeEl.style.color = light === 'green' ? '#86efac' : light === 'red' ? '#fca5a5' : '#fde047';
+  badgeEl.style.borderColor = light === 'green' ? '#22c55e' : light === 'red' ? '#ef4444' : '#f59e0b';
+
+  if (idxData.close !== null && idxData.close !== undefined) {
+    const isUp = idxData.change > 0;
+    const isDown = idxData.change < 0;
+    const cls = isUp ? 'up' : isDown ? 'down' : 'flat';
+    const sign = isUp ? '▲ +' : isDown ? '▼ ' : '';
+    priceEl.innerHTML = `${fmtNum(idxData.close, digits)} <span class="${cls}" style="font-size:0.86rem;">(${sign}${fmtNum(idxData.change, 2)} / ${(idxData.changePct || 0).toFixed(2)}%)</span>`;
   } else {
-    el('weather-meta').textContent = '載入中';
+    priceEl.textContent = '--';
+  }
+
+  const slopeVal = idxData.ma60Slope ?? 0;
+  const slopeStr = `${slopeVal > 0 ? '+' : ''}${fmtNum(slopeVal, 2)}`;
+  const slopeCol = slopeVal > 0 ? '#fca5a5' : slopeVal < 0 ? '#86efac' : '#cbd5e1';
+  metaEl.innerHTML = `20MA <b>${fmtNum(idxData.ma20, digits)}</b> ｜ 60MA <b>${fmtNum(idxData.ma60, digits)}</b> ｜ 60MA斜率 <b style="color:${slopeCol}">${slopeStr}</b><br>📌 防誤判狀態：<b>${idxData.streakText || '--'}</b>`;
+}
+
+function renderWeatherBanner() {
+  const w = state.marketWeather;
+  if (!w) return;
+
+  renderSingleIndexCard('taiex', w.taiex, 2);
+  renderSingleIndexCard('otc', w.otc, 2);
+
+  const pullBanner = el('tsmc-pull-banner');
+  if (pullBanner) {
+    pullBanner.style.display = w.tsmcPullAlert ? 'block' : 'none';
   }
 }
 
@@ -264,7 +306,13 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
   const isETF = /^00/.test(s.code);
   const fundOk = isETF || s.fundamentalPass;
   const instOk = s.trustStreak >= 2 || s.foreignStreak >= 2 || (s.trustTodayLots > 0 && s.foreignTodayLots > 0);
-  const stopPrice = k.suggestedStopLoss;
+  const stopPrice = k.swingStopLoss ?? k.suggestedStopLoss;
+  const swingLow20 = k.swingLow20 ?? +(stopPrice / 0.985).toFixed(2);
+  const stopRiskPct = k.stopRiskPct ?? (k.close > 0 ? +(((k.close - stopPrice) / k.close) * 100).toFixed(2) : 0);
+  const stopRiskHigh = stopRiskPct > 8;
+  const stopSubText = stopRiskHigh
+    ? `⚠️ 前低 ${fmtNum(swingLow20)}｜風險距離 ${stopRiskPct.toFixed(2)}% (>8% 離起漲點遠不宜追高！)`
+    : `前波20日低點 ${fmtNum(swingLow20)} 元｜停損風險距離 ${stopRiskPct.toFixed(2)}% (≤8% 安全)`;
   const riskGap = Math.max(k.close - stopPrice, k.close * 0.03);
   const targetPrice = +(k.close + riskGap * 2).toFixed(2);
   const buyZoneLow = k.ma20;
@@ -279,9 +327,10 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
       p1Label: '🚫 空手可以買嗎？',
       p1Val: '千萬別買！',
       p1Sub: `等哪天重新站回 ${fmtNum(k.ma20)} 元以上再看`,
-      p2Label: '🚨 手上已有這檔怎麼辦？',
-      p2Val: `建議賣出（現價 ${fmtNum(k.close)}）`,
-      p2Sub: `已跌破藍線 ${fmtNum(k.ma20)} 元防守區`,
+      p2Label: '🛑 前波低點停損價（前20日低 × 0.985）',
+      p2Val: `${fmtNum(stopPrice)} 元（現價已破月線）`,
+      p2Sub: stopSubText,
+      p2Warn: stopRiskHigh,
       p3Label: '👀 下次轉強觀察價',
       p3Val: `站回 ${fmtNum(k.ma20)} 元`,
       p3Sub: '沒站回去前都不碰',
@@ -294,11 +343,15 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
     const allPass = s.trustStreak >= 2 || s.foreignStreak >= 2;
     const isIgnited = k.engineStatus === 'ignited';
     const isCooling = k.engineStatus === 'cooling' || k.engineStatus === 'overheated_turn';
-    const isPower = allPass && isIgnited;
-    const stormWarn = state.marketWeather?.status === 'storm'
-      ? ' ⚠️（注意：今天大盤颳颱風，想買建議只買平時一半股數，或先用模擬練習！）'
+    const isPower = allPass && isIgnited && !stopRiskHigh;
+    const pullNote = (state.marketWeather?.tsmcPullAlert && s.market === 'TPEX')
+      ? ' ⚠️（拉積盤警戒中：上櫃中小型股建議縮減買進股數！）'
       : '';
+    const stormWarn = state.marketWeather?.status === 'storm'
+      ? ' ⚠️（注意：目前大盤/櫃買亮紅燈偏空，想買建議減半資金或先模擬練習！）'
+      : pullNote;
     const whaleNote = s.whaleLabel ? `、而且【${s.whaleLabel}】` : '';
+    const undercutNote = s.undercutReversal ? '、出現【⚡破底翻＋法人轉買】強勢洗盤訊號' : '';
     const engineNote = isIgnited
       ? '、KD＋MACD 雙引擎同步點火🔥'
       : isCooling
@@ -318,14 +371,15 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
           ? '🟢 綠燈：現在可以考慮買進！（大戶連買＋公司賺錢＋好買點）'
           : '🟢 綠燈：價格來到買點區！（靠近藍色起漲線，不追高好位置）',
       reason: allPass
-        ? `大戶正在連續買進${whaleNote}、公司有賺錢${engineNote}，股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元），萬一看錯停損很小！${stormWarn}`
-        : `股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元），離防守底線很近${engineNote}。${instOk ? '' : '（目前大戶還沒明顯連買，小量試單即可）'}${stormWarn}`,
+        ? `大戶正在連續買進${whaleNote}${undercutNote}、公司有賺錢${engineNote}，股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元）！${stormWarn}`
+        : `股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元）${undercutNote}${engineNote}。${instOk ? '' : '（目前大戶還沒明顯連買，小量試單即可）'}${stormWarn}`,
       p1Label: '📥 哪裡買？（建議買進價）',
       p1Val: `${fmtNum(k.close)} 元 附近`,
       p1Sub: `理想不追高區間：${fmtNum(buyZoneLow)} ～ ${fmtNum(buyZoneHigh)} 元`,
-      p2Label: '🛑 跌破幾元認賠賣？（保命停損）',
+      p2Label: '🛑 建議停損價（前20日低點 × 0.985）',
       p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
-      p2Sub: '看錯就小賠下車，絕不硬撐套牢',
+      p2Sub: stopSubText,
+      p2Warn: stopRiskHigh,
       p3Label: '🎯 漲到幾元賺錢賣？（目標＋移動停利）',
       p3Val: `首波目標 ${fmtNum(targetPrice)} 元`,
       p3Sub: `登記管家後，漲超過 8%~15% 會自動幫你往上墊高保底線！`,
@@ -343,9 +397,10 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
       p1Label: '⏳ 空手建議',
       p1Val: '建議換挑綠燈股',
       p1Sub: '避開營收衰退或虧損公司更穩',
-      p2Label: '🛑 若已持有・認賠防守價',
+      p2Label: '🛑 前波低點停損價（前20日低 × 0.985）',
       p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
-      p2Sub: '跌破月線下方務必出場',
+      p2Sub: stopSubText,
+      p2Warn: stopRiskHigh,
       p3Label: '🎯 若已持有・短線收割價',
       p3Val: `約 ${fmtNum(targetPrice)} 元`,
       p3Sub: '有賺可先見好就收',
@@ -366,9 +421,10 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
     p1Label: '⏳ 空手想買要等幾元？',
     p1Val: `等跌回 ${fmtNum(buyZoneLow)}~${fmtNum(buyZoneHigh)}`,
     p1Sub: '先按上方「☆ 收藏自選」，降價不破線再買',
-    p2Label: '🛑 手上已有這檔・幾元該賣？',
+    p2Label: '🛑 前波低點停損價（前20日低 × 0.985）',
     p2Val: `跌破 ${fmtNum(stopPrice)} 元 才賣`,
-    p2Sub: '沒跌破前都繼續抱著讓它賺！',
+    p2Sub: stopSubText,
+    p2Warn: stopRiskHigh,
     p3Label: '🎯 手上已有這檔・收割參考',
     p3Val: `${fmtNum(targetPrice)} 元（或破藍線賣）`,
     p3Sub: isTooHigh ? '短線漲很急，也可先賣一半放口袋' : '順風上漲中，不用太早賣飛',
@@ -466,9 +522,10 @@ async function loadScreener(refresh = false) {
       }
     }
 
+    renderDateGuard(data.latestPriceDate || data.marketWeather?.lastDate, data.latestInstDate);
     renderWeatherBanner();
 
-    statusEl.textContent = `已自動巡邏 ${fmtInt(data.totalScanned)} 檔台股 ｜ 大戶最新資料日：${data.latestInstDate} ｜ 精選追蹤：${state.stocks.length} 檔`;
+    statusEl.textContent = `已自動巡邏 ${fmtInt(data.totalScanned)} 檔台股 ｜ 股價日：${data.latestPriceDate || '--'} ｜ 法人日：${data.latestInstDate} ｜ 精選追蹤：${state.stocks.length} 檔`;
 
     renderButler();
     renderList();
@@ -710,6 +767,9 @@ function renderList() {
 
     const instBadges = [];
     if (isHeld) instBadges.push(`<span class="badge" style="background:#2563eb; color:#fff;">🔔 盯盤管家中</span>`);
+    if (s.undercutReversal) {
+      instBadges.push(`<span class="badge badge-undercut" title="近3日盤中跌破前20日低點後當日收復前低，且當日外資或投信買超！">⚡ 破底翻+法人買</span>`);
+    }
     if (s.whaleLabel) {
       instBadges.push(`<span class="badge badge-whale">${s.whaleLabel}</span>`);
     } else if (s.trustStreak >= 2) {
@@ -727,6 +787,15 @@ function renderList() {
       instBadges.push(`<span class="badge badge-engine">🔥 雙引擎點火</span>`);
     }
 
+    // 【功能 B：前波低點自動停損計算 ＆ 超過 8% 警示顏色標註】
+    const swingLow = k.swingLow20 ?? +(k.suggestedStopLoss / 0.985).toFixed(2);
+    const swingStop = k.swingStopLoss ?? k.suggestedStopLoss;
+    const riskPct = k.stopRiskPct ?? (k.close > 0 ? +(((k.close - swingStop) / k.close) * 100).toFixed(2) : 0);
+    const isHighRisk = riskPct > 8;
+    const riskBadgeHtml = isHighRisk
+      ? `<span class="badge badge-risk-danger" title="距離前波低點停損已超過 8%，離起漲點太遠、不宜追高！">⚠️ 停損距離 ${riskPct.toFixed(1)}% (&gt;8%勿追)</span>`
+      : `<span class="badge badge-risk-safe">🛡️ 停損距離 ${riskPct.toFixed(1)}%</span>`;
+
     return `
       <div class="stock-card ${isSelected ? 'selected' : ''}" data-code="${s.code}">
         <div class="sc-top">
@@ -741,6 +810,10 @@ function renderList() {
         <div class="badges">
           <span class="badge ${tlBadgeCls}" style="${tlStyle}">${tl.badge}</span>
           ${instBadges.join('')}
+        </div>
+        <div class="risk-stop-row ${isHighRisk ? 'risk-high' : ''}">
+          <span>前低 <b>${fmtNum(swingLow)}</b> ➔ 停損 <b>${fmtNum(swingStop)}</b></span>
+          ${riskBadgeHtml}
         </div>
       </div>
     `;
@@ -820,7 +893,10 @@ function selectStock(s) {
 
   el('tl-p2-label').textContent = tl.p2Label || '🛑 哪裡認賠賣？';
   el('tl-p2-val').textContent = tl.p2Val || '--';
-  el('tl-p2-sub').textContent = tl.p2Sub || '';
+  const p2SubEl = el('tl-p2-sub');
+  p2SubEl.textContent = tl.p2Sub || '';
+  p2SubEl.style.color = tl.p2Warn ? '#fca5a5' : '';
+  p2SubEl.style.fontWeight = tl.p2Warn ? '700' : '';
 
   el('tl-p3-label').textContent = tl.p3Label || '🎯 哪裡賺錢賣？';
   el('tl-p3-val').textContent = tl.p3Val || '--';
@@ -888,7 +964,10 @@ function selectStock(s) {
   el('g4-main').textContent = k.engineLabel || '⚡ 動力計算中';
   el('g4-sub').textContent = k.engineDetail || `KD(${k.kdK ?? '--'}/${k.kdD ?? '--'}) ｜ MACD柱(${k.macdOsc ?? '--'})`;
 
-  el('d-advice').innerHTML = `<strong>🧭 ${isMid ? '中線大波段（抱2～6個月）' : '短波段（抱2～6週）'}看盤解讀：</strong>${isMid ? (k.midSignalAdvice || k.signalAdvice) : k.signalAdvice}`;
+  const undercutBanner = s.undercutReversal && s.undercutInfo
+    ? `<br><span style="color:#fde047; font-weight:700;">⚡ 加分訊號【破底翻+法人買】：</span>${s.undercutInfo.date} 盤中最低 ${fmtNum(s.undercutInfo.low)} 元跌破前20日低點(${fmtNum(s.undercutInfo.prior20Low)})後強勢收高至 ${fmtNum(s.undercutInfo.close)} 元，且當日法人轉買（投信 ${s.undercutInfo.trustLots >= 0 ? '+' : ''}${s.undercutInfo.trustLots} 張／外資 ${s.undercutInfo.foreignLots >= 0 ? '+' : ''}${s.undercutInfo.foreignLots} 張）！`
+    : '';
+  el('d-advice').innerHTML = `<strong>🧭 ${isMid ? '中線大波段（抱2～6個月）' : '短波段（抱2～6週）'}看盤解讀：</strong>${isMid ? (k.midSignalAdvice || k.signalAdvice) : k.signalAdvice}${undercutBanner}`;
 
   // Populate 6-day institutional table
   const tbody = el('inst-tbody');

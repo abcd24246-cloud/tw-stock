@@ -141,7 +141,9 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   const sig = k.signalType;
   const isETF = /^00/.test(s.code);
   const fundOk = isETF || s.fundamentalPass;
-  const stopPrice = k.suggestedStopLoss;
+  const stopPrice = k.swingStopLoss ?? k.suggestedStopLoss;
+  const riskPct = k.stopRiskPct ?? +(((k.close - stopPrice) / k.close) * 100).toFixed(2);
+  const riskWarn = riskPct > 8 ? ` ⚠️(>8%不宜追高)` : ` (${riskPct}%)`;
   const riskGap = Math.max(k.close - stopPrice, k.close * 0.03);
   const targetPrice = +(k.close + riskGap * 2).toFixed(2);
   const sign = k.change > 0 ? '+' : '';
@@ -149,7 +151,7 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   let light = '🟡 黃燈：已漲一段別追高（有貨續抱）';
   let guide = [
     `⏳ 空手等跌回：${fmtNum(k.ma20)}～${fmtNum(k.ma20 * 1.04)} 元`,
-    `🛑 有貨認賠線：跌破 ${fmtNum(stopPrice)} 元才賣`,
+    `🛑 前低停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
     `🎯 首波收割價：約 ${fmtNum(targetPrice)} 元`
   ].join('\n');
 
@@ -157,7 +159,7 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
     light = '🔴 紅燈：破線別買！（手上有貨該賣出）';
     guide = [
       `🚫 空手建議：正在走下坡，千萬別買！`,
-      `🚨 有貨建議：已跌破藍線(${fmtNum(k.ma20)})，建議賣出`,
+      `🚨 前低停損線：${fmtNum(stopPrice)} 元（前20日低 ${fmtNum(k.swingLow20)}）`,
       `👀 轉強條件：等站回 ${fmtNum(k.ma20)} 元以上再看`
     ].join('\n');
   } else if ((sig === 'buy_a' || sig === 'buy_b') && fundOk) {
@@ -170,7 +172,7 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
         : '🟢 綠燈：靠近藍色起漲線（買點區）';
     guide = [
       `📥 參考買進價：${fmtNum(k.close)} 元附近`,
-      `🛑 認賠保命價：跌破 ${fmtNum(stopPrice)} 元立刻賣`,
+      `🛑 前低停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
       `🎯 首波目標價：${fmtNum(targetPrice)} 元（賺8%~15%自動啟動移動停利）`
     ].join('\n');
   } else if (!fundOk) {
@@ -189,9 +191,15 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   const midLine = k.ma60
     ? `🐢 中線(60日生命線 ${fmtNum(k.ma60)} 元)：${k.midSignalLabel || '--'}`
     : '';
-  const weatherWarn = marketWeather?.status === 'storm'
-    ? `\n⛈️ 大盤颱風警報中：目前整個股市偏弱，想買請減半資金或先模擬練習！`
+  const undercutLine = s.undercutReversal
+    ? `⚡ 加分訊號：破底翻+法人買（${s.undercutInfo?.date || '近期'}收復前低 ${fmtNum(s.undercutInfo?.prior20Low)}）`
     : '';
+  const pullWarn = marketWeather?.tsmcPullAlert
+    ? `\n⚠️ 拉積盤警戒：中小型股建議縮減部位！`
+    : '';
+  const weatherWarn = marketWeather?.status === 'storm'
+    ? `\n🔴 指數空頭警戒：目前大盤/櫃買偏弱，想買請減半資金或先觀望！`
+    : pullWarn;
 
   return [
     `📊 ${s.code} ${s.name}`,
@@ -201,6 +209,7 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
     guide,
     `━━━━━━━━━━━━━━`,
     `💡 大戶：${instNote}`,
+    ...(undercutLine ? [undercutLine] : []),
     `${engineLine}`,
     `🏃 短波段藍線(月線)：${fmtNum(k.ma20)} 元`,
     ...(midLine ? [midLine] : []),
@@ -213,8 +222,10 @@ export async function buildDailyReportText(universe, positionsInput = null) {
   const w = universe.marketWeather || (await fetchMarketWeather(false));
   const lines = [
     `🚦【台股紅綠燈】收盤提醒日報`,
-    `📅 資料日：${universe.latestInstDate}`,
-    `${w.headline}`,
+    `📈 最新股價日：${universe.latestPriceDate || w?.lastDate || '--'}`,
+    `🏦 最新籌碼日：${universe.latestInstDate}`,
+    `📊 加權：${w?.taiex?.lightLabel || '--'} ｜ 櫃買OTC：${w?.otc?.lightLabel || '--'}`,
+    ...(w?.tsmcPullAlert ? [`⚠️ 拉積盤警戒：中小型股建議縮減部位`] : []),
     `━━━━━━━━━━━━━━`
   ];
 
@@ -332,15 +343,22 @@ export async function handleLineWebhookEvents(events = []) {
         continue;
       }
 
-      if (['天氣', '大盤'].includes(text)) {
+      if (['天氣', '大盤', '櫃買'].includes(text)) {
         const w = await fetchMarketWeather(false);
-        const sign = w.change > 0 ? '+' : '';
+        const tx = w.taiex || {};
+        const ot = w.otc || {};
+        const txSign = tx.change > 0 ? '+' : '';
+        const otSign = ot.change > 0 ? '+' : '';
         await sendLineReply(
           ev.replyToken,
           `${w.headline}\n━━━━━━━━━━━━━━\n` +
-          `📊 指數：${fmtNum(w.close, 0)} (${sign}${w.changePct.toFixed(2)}%)\n` +
-          `📏 月線：${fmtNum(w.ma20, 0)} ／ 季線：${fmtNum(w.ma60, 0)}\n\n` +
-          `💡 白話建議：\n${w.summary}`
+          `🏛️ 加權指數：${fmtNum(tx.close, 2)} (${txSign}${(tx.changePct || 0).toFixed(2)}%)\n` +
+          `   ${tx.lightLabel}｜${tx.streakText}\n` +
+          `   20MA ${fmtNum(tx.ma20, 0)} / 60MA ${fmtNum(tx.ma60, 0)} (斜率 ${tx.ma60Slope > 0 ? '+' : ''}${tx.ma60Slope})\n\n` +
+          `🏪 櫃買指數(OTC)：${fmtNum(ot.close, 2)} (${otSign}${(ot.changePct || 0).toFixed(2)}%)\n` +
+          `   ${ot.lightLabel}｜${ot.streakText}\n` +
+          `   20MA ${fmtNum(ot.ma20, 2)} / 60MA ${fmtNum(ot.ma60, 2)} (斜率 ${ot.ma60Slope > 0 ? '+' : ''}${ot.ma60Slope})` +
+          (w.tsmcPullAlert ? `\n\n${w.tsmcPullText}` : '')
         );
         continue;
       }

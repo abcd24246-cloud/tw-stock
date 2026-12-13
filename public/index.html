@@ -28,14 +28,45 @@
     </div>
   </header>
 
-  <!-- Top Market Weather Filter + Automatic Buy/Sell Alert Butler -->
+  <!-- Top Data Date Guard + Dual Market Traffic Lights (TAIEX & OTC) + Butler -->
   <div class="butler-wrap">
-    <section id="weather-banner" class="weather-banner weather-sunny">
-      <div class="wb-main">
-        <div id="weather-headline" class="wb-headline">🌤️ 正在檢查今日台股大盤天氣...</div>
-        <div id="weather-summary" class="wb-summary">出海捕魚前先看有沒有颱風：系統正在比對台股大盤指數與月線、季線位置...</div>
+    <!-- 功能 D：資料日期防呆 -->
+    <div id="data-date-bar" class="date-guard-bar">
+      <div class="dg-pills">
+        <span class="dg-pill">📈 最新股價日期：<b id="dg-price-date">載入中...</b> <small style="color:#93c5fd;">(還原權息K線)</small></span>
+        <span class="dg-pill">🏦 最新法人籌碼日期：<b id="dg-inst-date">載入中...</b></span>
       </div>
-      <div id="weather-meta" class="wb-meta">--</div>
+      <span id="dg-sync-hint" class="dg-sync-hint">正在核對資料更新狀態...</span>
+    </div>
+
+    <!-- 功能 A：大盤與櫃買指數（OTC）雙紅綠燈 ＋ 防拉積盤提示 -->
+    <section class="dual-index-wrap">
+      <div id="tsmc-pull-banner" class="tsmc-pull-banner" style="display:none;">
+        ⚠️ <b>拉積盤警戒：中小型股建議縮減部位</b>（目前加權指數為綠燈，但代表中小型股的櫃買指數 OTC 為黃燈/紅燈，資金僅集中在大型權值股！）
+      </div>
+      <div class="dual-index-grid">
+        <div id="idx-card-taiex" class="idx-card idx-yellow">
+          <div class="idx-top">
+            <div>
+              <div class="idx-name">🏛️ 台灣加權指數（大型股風向）</div>
+              <div id="taiex-price" class="idx-price">--</div>
+            </div>
+            <div id="taiex-badge" class="idx-light-badge">🟡 載入中</div>
+          </div>
+          <div id="taiex-meta" class="idx-meta">正在計算 20MA / 60MA 斜率與連 3 日確認規則...</div>
+        </div>
+
+        <div id="idx-card-otc" class="idx-card idx-yellow">
+          <div class="idx-top">
+            <div>
+              <div class="idx-name">🏪 櫃買指數 OTC（中小型股風向）</div>
+              <div id="otc-price" class="idx-price">--</div>
+            </div>
+            <div id="otc-badge" class="idx-light-badge">🟡 載入中</div>
+          </div>
+          <div id="otc-meta" class="idx-meta">正在計算 20MA / 60MA 斜率與連 3 日確認規則...</div>
+        </div>
+      </div>
     </section>
 
     <section class="butler-card">

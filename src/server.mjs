@@ -85,6 +85,7 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, {
         updatedAt: universe.updatedAt,
+        latestPriceDate: universe.latestPriceDate,
         latestInstDate: universe.latestInstDate,
         instDates: universe.instDates,
         totalScanned: universe.totalScanned,

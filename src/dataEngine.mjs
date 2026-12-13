@@ -273,88 +273,229 @@ async function getAllFundamentals(forceRefresh = false) {
   return map;
 }
 
-// Fetch Taiwan Weighted Index (^TWII) to determine overall Market Weather (大盤濾網)
+// Evaluate single market index (TAIEX or OTC) with 3-consecutive-day anti-whipsaw rule & 60MA 5-day slope
+function evaluateIndexTrafficLight(name, bars) {
+  if (!Array.isArray(bars) || bars.length < 25) {
+    return {
+      name,
+      light: 'yellow',
+      lightLabel: '🟡 黃燈（盤整）',
+      close: bars?.[bars.length - 1]?.close ?? null,
+      change: 0,
+      changePct: 0,
+      lastDate: bars?.[bars.length - 1]?.date || '',
+      ma20: null,
+      ma60: null,
+      ma60Slope: null,
+      streakText: '資料載入中'
+    };
+  }
+
+  for (let i = 0; i < bars.length; i++) {
+    const avg = (n) => {
+      if (i < n - 1) return null;
+      let s = 0;
+      for (let j = i - n + 1; j <= i; j++) s += bars[j].close;
+      return +(s / n).toFixed(2);
+    };
+    bars[i].ma20 = avg(20);
+    bars[i].ma60 = avg(60);
+  }
+
+  const n = bars.length;
+  const last = bars[n - 1];
+  const prev = bars[n - 2] || last;
+  const change = +(last.close - prev.close).toFixed(2);
+  const changePct = prev.close > 0 ? +((change / prev.close) * 100).toFixed(2) : 0;
+
+  // 60MA slope = Today's 60MA - 5-trading-days-ago 60MA
+  const ref5 = bars[n - 6];
+  const ma60Slope = (last.ma60 !== null && ref5?.ma60 !== null && ref5?.ma60 !== undefined)
+    ? +(last.ma60 - ref5.ma60).toFixed(2)
+    : 0;
+
+  // Count consecutive trading days above both (20MA & 60MA) or below both (20MA & 60MA)
+  let aboveBothDays = 0;
+  let belowBothDays = 0;
+  for (let i = n - 1; i >= 0; i--) {
+    const b = bars[i];
+    if (b.ma20 === null || b.ma60 === null) break;
+    if (b.close > b.ma20 && b.close > b.ma60) {
+      if (belowBothDays > 0) break;
+      aboveBothDays++;
+    } else if (b.close < b.ma20 && b.close < b.ma60) {
+      if (aboveBothDays > 0) break;
+      belowBothDays++;
+    } else {
+      break;
+    }
+  }
+
+  let light = 'yellow';
+  let lightLabel = '🟡 黃燈（盤整）';
+  let streakText = '雙均線間整理中';
+
+  if (aboveBothDays >= 3 && ma60Slope > 0) {
+    light = 'green';
+    lightLabel = '🟢 綠燈（多頭）';
+    streakText = `連 ${aboveBothDays} 日站穩 20/60MA 之上`;
+  } else if (belowBothDays >= 3 && ma60Slope < 0) {
+    light = 'red';
+    lightLabel = '🔴 紅燈（空頭）';
+    streakText = `連 ${belowBothDays} 日跌破 20/60MA 之下`;
+  } else if (aboveBothDays > 0 && aboveBothDays < 3) {
+    streakText = `站上雙均線第 ${aboveBothDays}/3 日（防誤判觀察中）`;
+  } else if (belowBothDays > 0 && belowBothDays < 3) {
+    streakText = `跌破雙均線第 ${belowBothDays}/3 日（防誤判觀察中）`;
+  } else if (aboveBothDays >= 3 && ma60Slope <= 0) {
+    streakText = `連 ${aboveBothDays} 日站上雙均線，惟 60MA 斜率尚未翻正`;
+  } else if (belowBothDays >= 3 && ma60Slope >= 0) {
+    streakText = `連 ${belowBothDays} 日破線，惟 60MA 斜率仍上揚支撐`;
+  }
+
+  return {
+    name,
+    light,
+    lightLabel,
+    lastDate: last.date,
+    close: last.close,
+    change,
+    changePct,
+    ma20: last.ma20,
+    ma60: last.ma60,
+    ma60Slope,
+    aboveBothDays,
+    belowBothDays,
+    streakText
+  };
+}
+
+// Fetch TPEx Official OTC Index (櫃買指數) daily K across last 5 months (~100 trading days)
+async function fetchOtcIndexBars(forceRefresh = false) {
+  const now = new Date();
+  const curYM = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const months = [];
+  for (let mOffset = 5; mOffset >= 0; mOffset--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - mOffset, 1);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    months.push({ ym: `${y}${m}`, queryDate: `${y}/${m}/01`, isCurrent: `${y}${m}` === curYM });
+  }
+
+  const monthResults = await Promise.all(months.map(async (m) => {
+    const cKey = m.isCurrent ? `otc_inx_cur_${formatYMD(now).compact}` : `otc_inx_hist_${m.ym}`;
+    const maxAge = m.isCurrent ? 45 * 60 * 1000 : 30 * 24 * 3600 * 1000;
+    if (!forceRefresh) {
+      const cached = await readJsonCache(cKey, maxAge);
+      if (cached && Array.isArray(cached)) return cached;
+    }
+    try {
+      const json = await fetchJson(`https://www.tpex.org.tw/www/zh-tw/indexInfo/inx?date=${m.queryDate}&response=json`, 9000);
+      const rows = json?.tables?.[0]?.data;
+      if (Array.isArray(rows) && rows.length > 0) {
+        const parsed = rows.map(r => {
+          const iso = String(r[0] || '').trim().replace(/\//g, '-');
+          const close = parseNum(r[4]);
+          return (iso && close !== null) ? { date: iso, close: +close.toFixed(2) } : null;
+        }).filter(Boolean);
+        if (parsed.length > 0) await writeJsonCache(cKey, parsed);
+        return parsed;
+      }
+    } catch {}
+    return [];
+  }));
+
+  const byDate = new Map();
+  for (const arr of monthResults) {
+    for (const item of arr) byDate.set(item.date, item);
+  }
+
+  // Also check TPEx OpenAPI current-month index to guarantee latest day is included
+  try {
+    const latestOpen = await fetchJson('https://www.tpex.org.tw/openapi/v1/tpex_index', 7000);
+    if (Array.isArray(latestOpen)) {
+      for (const r of latestOpen) {
+        const dStr = String(r.Date || '').trim();
+        const cVal = parseNum(r.Close);
+        if (dStr.length === 8 && cVal !== null) {
+          const iso = `${dStr.slice(0, 4)}-${dStr.slice(4, 6)}-${dStr.slice(6, 8)}`;
+          byDate.set(iso, { date: iso, close: +cVal.toFixed(2) });
+        }
+      }
+    }
+  } catch {}
+
+  return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Fetch Dual Market Traffic Lights: 台灣加權指數 (^TWII) + 櫃買指數 (OTC) + 拉積盤警戒
 export async function fetchMarketWeather(forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `market_weather_${todayCompact}`;
+  const cacheKey = `market_weather_v2_${todayCompact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
     if (cached) return cached;
   }
 
-  const symbols = ['%5ETWII', '0050.TW'];
-  let result = null;
-  let usedSymbol = '^TWII';
-  for (const sym of symbols) {
-    try {
-      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=6mo&interval=1d`, 9000);
-      const r = json?.chart?.result?.[0];
-      if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 20) {
-        result = r;
-        usedSymbol = sym === '%5ETWII' ? '^TWII' : '0050';
-        break;
+  const [taiexBars, otcBars] = await Promise.all([
+    (async () => {
+      const symbols = ['%5ETWII', '0050.TW'];
+      for (const sym of symbols) {
+        try {
+          const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=9mo&interval=1d`, 9000);
+          const r = json?.chart?.result?.[0];
+          if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 25) {
+            const ts = r.timestamp;
+            const q = r.indicators?.quote?.[0] || {};
+            const adj = r.indicators?.adjclose?.[0]?.adjclose || [];
+            const arr = [];
+            for (let i = 0; i < ts.length; i++) {
+              const c = adj[i] ?? q.close?.[i];
+              if (c == null) continue;
+              arr.push({
+                date: formatYMD(new Date(ts[i] * 1000)).iso,
+                close: +Number(c).toFixed(2)
+              });
+            }
+            return arr;
+          }
+        } catch {}
       }
-    } catch {}
-  }
+      return [];
+    })(),
+    fetchOtcIndexBars(forceRefresh)
+  ]);
 
-  if (!result) {
-    return {
-      status: 'cloudy',
-      icon: '⛅',
-      headline: '⛅ 今日台股大盤天氣：資料載入中（請先看個股紅綠燈）',
-      summary: '暫時無法取得大盤指數，挑選股票時請嚴格遵守保命停損價。',
-      close: null,
-      change: 0,
-      changePct: 0,
-      ma20: null,
-      ma60: null
-    };
-  }
+  const taiex = evaluateIndexTrafficLight('台灣加權指數', taiexBars);
+  const otc = evaluateIndexTrafficLight('櫃買指數 (OTC)', otcBars);
 
-  const ts = result.timestamp || [];
-  const q = result.indicators?.quote?.[0] || {};
-  const closes = [];
-  let lastDate = '';
-  for (let i = 0; i < ts.length; i++) {
-    const c = q.close?.[i];
-    if (c == null) continue;
-    closes.push(+c.toFixed(2));
-    lastDate = formatYMD(new Date(ts[i] * 1000)).iso;
-  }
+  // 防拉積盤提示：加權為綠燈 但 櫃買為黃燈或紅燈
+  const tsmcPullAlert = taiex.light === 'green' && (otc.light === 'yellow' || otc.light === 'red');
+  const tsmcPullText = tsmcPullAlert
+    ? '⚠️ 拉積盤警戒：中小型股建議縮減部位（加權綠燈但櫃買偏弱，資金僅集中大型權值股）'
+    : '';
 
-  const avgTail = (n) => {
-    if (closes.length < n) return null;
-    let s = 0;
-    for (let i = closes.length - n; i < closes.length; i++) s += closes[i];
-    return +(s / n).toFixed(2);
-  };
+  let status = 'cloudy';
+  let icon = '🟡';
+  let headline = `加權 ${taiex.lightLabel} ｜ 櫃買OTC ${otc.lightLabel}`;
+  let summary = `大盤 60MA斜率 ${taiex.ma60Slope > 0 ? '+' : ''}${taiex.ma60Slope ?? '--'}（${taiex.streakText}）｜ 櫃買 60MA斜率 ${otc.ma60Slope > 0 ? '+' : ''}${otc.ma60Slope ?? '--'}（${otc.streakText}）`;
 
-  const close = closes[closes.length - 1];
-  const prevClose = closes[closes.length - 2] || close;
-  const change = +(close - prevClose).toFixed(2);
-  const changePct = prevClose > 0 ? +(((change) / prevClose) * 100).toFixed(2) : 0;
-  const ma20 = avgTail(20);
-  const ma60 = avgTail(60);
-  const unit = usedSymbol === '^TWII' ? '點' : '元';
-  const nameLabel = usedSymbol === '^TWII' ? '台股大盤指數' : '台灣50指數(0050)';
-
-  let status = 'sunny';
-  let icon = '☀️';
-  let headline = '☀️ 今日台股天氣：大晴天（市場順風，綠燈好股可安心挑選）';
-  let summary = `${nameLabel}目前 ${close.toLocaleString('zh-TW')} ${unit}，穩站在月線（${ma20?.toLocaleString('zh-TW') ?? '--'}）與季線（${ma60?.toLocaleString('zh-TW') ?? '--'}）之上！大環境健康，挑到「⭐強力綠燈」可照計畫布局。`;
-
-  if (ma20 !== null && ma60 !== null) {
-    if (close < ma20 && close < ma60) {
-      status = 'storm';
-      icon = '⛈️';
-      headline = '⛈️ 今日台股天氣：颱風警報！（整個股市走弱，建議少買多看）';
-      summary = `${nameLabel}（${close.toLocaleString('zh-TW')} ${unit}）已跌破月線（${ma20.toLocaleString('zh-TW')}）與季線（${ma60.toLocaleString('zh-TW')}）！大盤正在颳颱風時，好股票也容易被拖下水，建議先忍住別亂買、或只用平時一半資金小試！`;
-    } else if (close < ma20 || close < ma60) {
-      status = 'cloudy';
-      icon = '⛅';
-      headline = '⛅ 今日台股天氣：多雲震盪（只挑「⭐雙重確認綠燈」小量買）';
-      summary = `${nameLabel}（${close.toLocaleString('zh-TW')} ${unit}）正在月線（${ma20.toLocaleString('zh-TW')}）與季線（${ma60.toLocaleString('zh-TW')}）之間拔河整理，建議只挑有「🔥雙引擎點火」的強力綠燈股，不追高！`;
-    }
+  if (taiex.light === 'green' && otc.light === 'green') {
+    status = 'sunny';
+    icon = '🟢';
+    headline = '🟢 大盤＋櫃買「雙綠燈多頭」！（大型股與中小型股同步順風）';
+  } else if (taiex.light === 'red' && otc.light === 'red') {
+    status = 'storm';
+    icon = '🔴';
+    headline = '🔴 大盤＋櫃買「雙紅燈空頭」！（連3日破雙均線且季線下彎，建議保留現金少買多看）';
+  } else if (taiex.light === 'red' || otc.light === 'red') {
+    status = 'storm';
+    icon = '🔴';
+    headline = `⚠️ 指數偏空警戒：加權 ${taiex.lightLabel} ／ 櫃買OTC ${otc.lightLabel}`;
+  } else if (tsmcPullAlert) {
+    status = 'cloudy';
+    icon = '⚠️';
+    headline = `⚠️ 拉積盤警戒：加權 🟢綠燈 但 櫃買 ${otc.lightLabel}（中小型股建議縮減部位）`;
   }
 
   const weather = {
@@ -362,21 +503,26 @@ export async function fetchMarketWeather(forceRefresh = false) {
     icon,
     headline,
     summary,
-    lastDate,
-    close,
-    change,
-    changePct,
-    ma20,
-    ma60
+    tsmcPullAlert,
+    tsmcPullText,
+    taiex,
+    otc,
+    // Backward-compatible top-level aliases for TAIEX
+    lastDate: taiex.lastDate || otc.lastDate,
+    close: taiex.close,
+    change: taiex.change,
+    changePct: taiex.changePct,
+    ma20: taiex.ma20,
+    ma60: taiex.ma60
   };
   await writeJsonCache(cacheKey, weather);
   return weather;
 }
 
-// Fetch 9-month daily K-line from Yahoo Finance and compute 5/10/20/60MA + KD(9,3,3) + MACD(12,26,9) + Short/Mid Signals
+// Fetch 9-month daily K-line from Yahoo Finance using Dividend/Split-Adjusted Prices (還原權息價 adjclose)
 export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `kline_v3_${code}_${todayCompact}`;
+  const cacheKey = `kline_v4_adj_${code}_${todayCompact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
     if (cached) return cached;
@@ -399,17 +545,25 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
 
   const ts = result.timestamp || [];
   const q = result.indicators?.quote?.[0] || {};
+  const adjArr = result.indicators?.adjclose?.[0]?.adjclose || [];
   const bars = [];
+  let adjustedApplied = false;
+
   for (let i = 0; i < ts.length; i++) {
-    const o = q.open?.[i], h = q.high?.[i], l = q.low?.[i], c = q.close?.[i], v = q.volume?.[i];
-    if (o == null || h == null || l == null || c == null) continue;
+    const rawO = q.open?.[i], rawH = q.high?.[i], rawL = q.low?.[i], rawC = q.close?.[i], v = q.volume?.[i];
+    if (rawO == null || rawH == null || rawL == null || rawC == null || rawC <= 0) continue;
+    const rawAdj = adjArr[i];
+    const adjFactor = (rawAdj != null && Number.isFinite(rawAdj) && rawAdj > 0) ? (rawAdj / rawC) : 1;
+    if (Math.abs(adjFactor - 1) > 0.0005) adjustedApplied = true;
+
     const dt = new Date(ts[i] * 1000);
     bars.push({
       date: formatYMD(dt).iso,
-      open: +o.toFixed(2),
-      high: +h.toFixed(2),
-      low: +l.toFixed(2),
-      close: +c.toFixed(2),
+      open: +(rawO * adjFactor).toFixed(2),
+      high: +(rawH * adjFactor).toFixed(2),
+      low: +(rawL * adjFactor).toFixed(2),
+      close: +(rawC * adjFactor).toFixed(2),
+      rawClose: +rawC.toFixed(2),
       volumeLots: Math.round((v || 0) / 1000) // Convert shares to 台股「張」
     });
   }
@@ -520,41 +674,49 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   const ma20Ref3 = bars[bars.length - 4]?.ma20 ?? prev.ma20 ?? ma20;
   const ma20Slope = (ma20 && ma20Ref3) ? +(((ma20 - ma20Ref3) / ma20Ref3) * 100).toFixed(2) : 0;
 
-  // Classify 20MA Swing Signal (一條月線波段買賣點)
+  // 【功能 B：前波低點自動停損計算（過去 20 個交易日最低價 * 0.985）】
+  const recent20Bars = bars.slice(-20);
+  let swingLow20 = last.low;
+  let swingLow20Date = last.date;
+  for (const b of recent20Bars) {
+    if (b.low <= swingLow20) {
+      swingLow20 = b.low;
+      swingLow20Date = b.date;
+    }
+  }
+  const swingStopLoss = +(swingLow20 * 0.985).toFixed(2);
+  const stopRiskPct = last.close > 0 ? +(((last.close - swingStopLoss) / last.close) * 100).toFixed(2) : 0;
+  const stopRiskHigh = stopRiskPct > 8;
+
+  // Classify 20MA Swing Signal (一條月線波段買賣點，停損採用前波20日低點 * 0.985)
   let signalType = 'unknown';
   let signalLabel = '資料不足';
   let signalAdvice = '上市時間較短，尚無完整 20 日均線。';
-  let suggestedStopLoss = +(last.close * 0.95).toFixed(2);
+  let suggestedStopLoss = swingStopLoss;
 
   if (ma20 !== null) {
-    // Suggested stop loss: 1.5% below 20MA (prevent minor intraday fake breakdown), capped at max 7% below entry
-    const rawStop = +(ma20 * 0.985).toFixed(2);
-    suggestedStopLoss = last.close > ma20
-      ? Math.max(rawStop, +(last.close * 0.93).toFixed(2))
-      : +(last.close * 0.95).toFixed(2);
-
     const crossedRecently = (prev.ma20 && prev.close <= prev.ma20 * 1.006) || (prev2.ma20 && prev2.close < prev2.ma20);
 
     if (last.close < ma20) {
       signalType = 'below';
       signalLabel = '❄️ 線下觀望（破線不買）';
-      signalAdvice = `股價(${last.close})壓在月線(${ma20})下方 ${bias20}%，上方有套牢賣壓。新手鐵則「線下不接刀」，若已持有則是破線出場訊號。`;
+      signalAdvice = `股價(${last.close})壓在月線(${ma20})下方 ${bias20}%，上方有套牢賣壓。新手鐵則「線下不接刀」，若已持有且跌破前低停損(${swingStopLoss})務必出場。`;
     } else if (bias20 > 10) {
       signalType = 'overheated';
       signalLabel = '⚠️ 漲太遠勿追（乖離過大）';
-      signalAdvice = `股價高出月線(${ma20})達 +${bias20}%！雖然很強，但離月線太遠追高容易被洗盤套牢，建議先放自選股等拉回月線附近。`;
+      signalAdvice = `股價高出月線(${ma20})達 +${bias20}%（距前低停損風險 ${stopRiskPct}%）！離起漲點太遠追高容易套牢，建議等拉回再觀察。`;
     } else if (crossedRecently && bias20 <= 6.8 && (last.close >= last.open || change > 0) && volRatio >= 1.15) {
       signalType = 'buy_a';
       signalLabel = '🔥 買點 A：帶量突破月線';
-      signalAdvice = `剛帶量站上月線(${ma20})！成交量是前5日均量的 ${volRatio} 倍，屬於大戶點火轉強訊號。跌破月線(${suggestedStopLoss} 附近)則停損。`;
+      signalAdvice = `剛帶量站上月線(${ma20})！成交量是前5日均量的 ${volRatio} 倍。前波20日低點為 ${swingLow20} 元，建議停損設在 ${swingStopLoss} 元（風險距離 ${stopRiskPct}%）。`;
     } else if (bias20 <= 4.0 && ma20Slope >= -0.45) {
       signalType = 'buy_b';
       signalLabel = '🎯 買點 B：靠近月線有撐';
-      signalAdvice = `股價離月線(${ma20})僅 +${bias20}% 且守穩線上！離支撐很近、萬一看錯停損很小（約 ${suggestedStopLoss} 元），屬於不追高好位置。`;
+      signalAdvice = `股價離月線(${ma20})僅 +${bias20}% 且守穩線上！前波20日低點 ${swingLow20} 元，建議停損價 ${swingStopLoss} 元（風險距離 ${stopRiskPct}%）。`;
     } else {
       signalType = 'hold';
       signalLabel = '✅ 線上續抱（多頭順風）';
-      signalAdvice = `穩穩站在月線(${ma20})上方 +${bias20}%，屬於多頭順風行進中；已持有者破線前可續抱，空手者可等小跌靠近月線再切入。`;
+      signalAdvice = `穩穩站在月線(${ma20})上方 +${bias20}%，屬於多頭順風行進中；前波低點防守價 ${swingStopLoss} 元（距離 ${stopRiskPct}%）。`;
     }
   }
 
@@ -632,11 +794,18 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     signalLabel,
     signalAdvice,
     suggestedStopLoss,
+    swingLow20,
+    swingLow20Date,
+    swingStopLoss,
+    stopRiskPct,
+    stopRiskHigh,
+    isAdjusted: true,
+    adjustedApplied,
     midSignalType,
     midSignalLabel,
     midSignalAdvice,
     midStopLoss,
-    bars: bars.slice(-90) // Last 90 trading days (~4.5 months) for both short 20-30d & mid-term 90d charts
+    bars: bars.slice(-90) // Last 90 trading days (~4.5 months, dividend/split-adjusted)
   };
 
   await writeJsonCache(cacheKey, payload);
@@ -761,6 +930,40 @@ function enrichStockStrategyMetrics(s) {
   s.midTrendBull = midMacdBull && (k.ma60Slope ?? 0) >= -0.35;
   s.midGreen = gate2Pass && midBuy && (gate1Pass || s.midFundStrong);
   s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
+
+  // 【功能 C：破底翻＋法人轉買（加分標籤，非必要篩選條件）】
+  // 近 3 個交易日內任一天：盤中最低價 < 過去 20 日最低價（該日前 20 日），且當日收盤價 > 該前低，且當日外資或投信買超
+  s.undercutReversal = false;
+  s.undercutInfo = null;
+  const bars = k.bars || [];
+  const instMap = new Map((s.instDaily || []).map(d => [d.date, d]));
+  if (bars.length >= 6) {
+    const checkStart = Math.max(5, bars.length - 3);
+    for (let idx = bars.length - 1; idx >= checkStart; idx--) {
+      const b = bars[idx];
+      const priorWindow = bars.slice(Math.max(0, idx - 20), idx);
+      if (priorWindow.length < 5) continue;
+      let prior20Low = Infinity;
+      for (const pb of priorWindow) {
+        if (pb.low < prior20Low) prior20Low = pb.low;
+      }
+      if (b.low < prior20Low && b.close > prior20Low) {
+        const inst = instMap.get(b.date);
+        if (inst && (inst.foreignLots > 0 || inst.trustLots > 0)) {
+          s.undercutReversal = true;
+          s.undercutInfo = {
+            date: b.date,
+            low: b.low,
+            close: b.close,
+            prior20Low,
+            foreignLots: inst.foreignLots,
+            trustLots: inst.trustLots
+          };
+          break;
+        }
+      }
+    }
+  }
   return s;
 }
 
@@ -979,14 +1182,14 @@ export async function buildScreenerData(forceRefresh = false) {
 
     stock.instScore = +instScore.toFixed(1);
 
-    if (isCommonStock && (stock.trustStreak >= 2 || stock.foreignStreak >= 3 || watchlist.includes(stock.code))) {
+    if (isCommonStock && (stock.trustStreak >= 2 || stock.foreignStreak >= 3 || stock.trustTodayLots >= 80 || stock.foreignTodayLots >= 600 || watchlist.includes(stock.code))) {
       candidates.push(stock);
     } else if (watchlist.includes(stock.code)) {
       candidates.push(stock);
     }
   }
 
-  // Pick top 75 candidates (plus ALL watchlist items) to enrich with 4-month K-line & 20MA signals!
+  // Pick top 110 candidates (plus ALL watchlist items) to enrich with 9-month adjusted K-line & signals!
   candidates.sort((a, b) => {
     const aw = watchlist.includes(a.code) ? 1 : 0;
     const bw = watchlist.includes(b.code) ? 1 : 0;
@@ -994,9 +1197,9 @@ export async function buildScreenerData(forceRefresh = false) {
     return b.instScore - a.instScore;
   });
 
-  const topPool = candidates.slice(0, 90);
+  const topPool = candidates.slice(0, 110);
 
-  await mapConcurrent(topPool, 10, async (stock) => {
+  await mapConcurrent(topPool, 12, async (stock) => {
     const kline = await fetchStockKlineAndSignal(stock.code, stock.market, forceRefresh);
     if (kline) {
       stock.kline = kline;
@@ -1022,16 +1225,27 @@ export async function buildScreenerData(forceRefresh = false) {
     const signalBoost = sig === 'buy_a' ? 100 : sig === 'buy_b' ? 85 : sig === 'hold' ? 40 : sig === 'overheated' ? 15 : -30;
     const engineBoost = eng === 'ignited' ? 38 : eng === 'cruising' ? 10 : eng === 'overheated_turn' ? -18 : -15;
     const whaleBoost = s.whaleLock === 'heavy' ? 42 : s.whaleLock === 'mild' ? 22 : 0;
+    const undercutBoost = s.undercutReversal ? 32 : 0;
+    const riskPenalty = s.kline.stopRiskHigh ? -15 : 8;
 
-    s.totalRankScore = +(s.instScore + signalBoost + engineBoost + whaleBoost + (gate2Pass ? 30 : -20)).toFixed(1);
+    s.totalRankScore = +(s.instScore + signalBoost + engineBoost + whaleBoost + undercutBoost + riskPenalty + (gate2Pass ? 30 : -20)).toFixed(1);
     finalStocks.push(s);
   }
 
   finalStocks.sort((a, b) => b.totalRankScore - a.totalRankScore);
   searchIndex.sort((a, b) => a.code.localeCompare(b.code));
 
+  // Derive latestPriceDate from enriched stocks & TAIEX index for 【功能 D：資料日期防呆】
+  let latestPriceDate = marketWeather?.taiex?.lastDate || marketWeather?.otc?.lastDate || '';
+  for (const s of finalStocks) {
+    if (s.kline?.lastDate && s.kline.lastDate > latestPriceDate) {
+      latestPriceDate = s.kline.lastDate;
+    }
+  }
+
   universeCache = {
     updatedAt: new Date().toISOString(),
+    latestPriceDate: latestPriceDate || '未知',
     latestInstDate,
     instDates: instDays.map(d => d.date),
     totalScanned: searchIndex.length,
