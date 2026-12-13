@@ -471,8 +471,12 @@ export async function fetchMarketWeather(forceRefresh = false) {
             const adj = r.indicators?.adjclose?.[0]?.adjclose || [];
             const arr = [];
             for (let i = 0; i < ts.length; i++) {
-              const c = adj[i] ?? q.close?.[i];
-              if (c == null) continue;
+              const rawC = q.close?.[i];
+              const rawAdj = adj[i];
+              const c = (rawAdj !== null && rawAdj !== undefined && Number.isFinite(Number(rawAdj)) && Number(rawAdj) > 0)
+                ? Number(rawAdj)
+                : rawC;
+              if (c == null || !Number.isFinite(Number(c)) || Number(c) <= 0) continue;
               arr.push({
                 date: formatYMD(new Date(ts[i] * 1000)).iso,
                 close: +Number(c).toFixed(2)
@@ -574,9 +578,17 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
 
   for (let i = 0; i < ts.length; i++) {
     const rawO = q.open?.[i], rawH = q.high?.[i], rawL = q.low?.[i], rawC = q.close?.[i], v = q.volume?.[i];
-    if (rawO == null || rawH == null || rawL == null || rawC == null || rawC <= 0) continue;
+    if (rawO == null || rawH == null || rawL == null || rawC == null || !Number.isFinite(rawC) || rawC <= 0) continue;
+
+    // Yahoo Finance 盤後 adjclose 空值防呆：若最新 K 棒（或任一 K 棒）adjclose 為 null / undefined / <= 0 / NaN，自動將還原係數設為 1
     const rawAdj = adjArr[i];
-    const adjFactor = (rawAdj != null && Number.isFinite(rawAdj) && rawAdj > 0) ? (rawAdj / rawC) : 1;
+    let adjFactor = 1;
+    if (rawAdj !== null && rawAdj !== undefined && Number.isFinite(Number(rawAdj)) && Number(rawAdj) > 0) {
+      adjFactor = Number(rawAdj) / rawC;
+    }
+    if (!Number.isFinite(adjFactor) || adjFactor <= 0) {
+      adjFactor = 1;
+    }
     if (Math.abs(adjFactor - 1) > 0.0005) adjustedApplied = true;
 
     const dt = new Date(ts[i] * 1000);
@@ -1019,7 +1031,6 @@ function enrichStockStrategyMetrics(s) {
     s.whaleLabel = '';
   }
 
-  const sig = k.signalType;
   const isETF = /^00/.test(s.code);
   // Derive official Trailing 4-Quarter EPS from official TWSE/TPEx PE (close / PE)
   if (!isETF && s.pe !== null && s.pe > 0 && k.close > 0) {
@@ -1028,27 +1039,7 @@ function enrichStockStrategyMetrics(s) {
     s.trailing4QEps = null;
   }
 
-  const gate1Pass = s.trustStreak >= 2 || s.foreignStreak >= 2;
-  const gate2Pass = isETF || s.fundamentalPass;
-  const gate3Buy = (sig === 'buy_a' || sig === 'buy_b') && k.liquidityPass && !k.climaxExcluded;
-  s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
-  s.powerGreen = s.all3GatesPass && (k.kdMacdResonance || k.engineStatus === 'ignited') && !k.stopRiskHigh;
-
-  // Mid-Term (2~6 months, 60MA Rising + Fundamental Growth + MACD Medium Trend) metrics
-  const midSig = k.midSignalType;
-  const midBuy = (midSig === 'buy_a' || midSig === 'buy_b') && k.liquidityPass && !k.climaxExcluded;
-  const strongGrowth = isETF
-    || (s.revYoY !== null && s.revYoY >= 12)
-    || (s.pe !== null && s.pe > 0 && s.pe <= 25 && (s.revYoY || 0) > 0)
-    || (s.dividendYield !== null && s.dividendYield >= 3.8 && (s.revYoY || 0) > 0);
-  const midMacdBull = Boolean(k.macdBullMomentum);
-
-  s.midFundStrong = gate2Pass && strongGrowth;
-  s.midTrendBull = midMacdBull && Boolean(k.ma60Rising);
-  s.midGreen = gate2Pass && midBuy && (gate1Pass || s.midFundStrong);
-  s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
-
-  // 【功能 C：破底翻＋法人轉買（加分標籤，非必要篩選條件）】
+  // 【功能 C：破底翻＋法人轉買（先判定，以便放寬均線位階至 >= 20MA * 0.97）】
   // 近 3 個交易日內任一天：盤中最低價 < 過去 20 日最低價（該日前 20 日），且當日收盤價 > 該前低，且當日外資或投信買超
   s.undercutReversal = false;
   s.undercutInfo = null;
@@ -1081,7 +1072,127 @@ function enrichStockStrategyMetrics(s) {
       }
     }
   }
+
+  // 放寬「⚡ 破底翻+法人買」均線位階限制：只要收盤價 >= 20MA * 0.97（且未乖離過熱 >10%、無爆量出貨），即允許通過篩選！
+  const undercutNear20MA = Boolean(
+    s.undercutReversal &&
+    k.ma20 !== null &&
+    k.close >= +(k.ma20 * 0.97).toFixed(2) &&
+    (k.bias20 === null || k.bias20 <= 10) &&
+    !k.climaxExcluded
+  );
+  s.undercutEntryPass = undercutNear20MA;
+
+  if (undercutNear20MA && (k.signalType === 'below' || k.signalType === 'flat_ma' || k.signalType === 'hold')) {
+    k.signalType = 'undercut_buy';
+    k.signalLabel = '⚡ 破底翻買點：洗盤收復前低（月線-3%內）';
+    k.signalAdvice = `近3日(${s.undercutInfo.date})跌破前20日低點(${s.undercutInfo.prior20Low})後強勢收復至 ${s.undercutInfo.close} 元，且當日法人轉買！目前收盤(${k.close})位於月線(${k.ma20}) ${k.bias20 > 0 ? '+' : ''}${k.bias20}%（符合 >= 20MA×0.97 破底翻轉折區），建議停損守 ${k.swingStopLoss} 元（風險距離 ${k.stopRiskPct}%）。`;
+  }
+
+  const sig = k.signalType;
+  const gate1Pass = (s.trustStreak >= 2 || s.foreignStreak >= 2)
+    || (undercutNear20MA && (s.trustTodayLots > 0 || s.foreignTodayLots > 0 || s.trustStreak >= 1 || s.foreignStreak >= 1));
+  const gate2Pass = isETF || s.fundamentalPass;
+  const gate3Buy = (sig === 'buy_a' || sig === 'buy_b' || sig === 'undercut_buy' || undercutNear20MA) && k.liquidityPass && !k.climaxExcluded;
+  s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
+  s.powerGreen = s.all3GatesPass && (k.kdMacdResonance || k.engineStatus === 'ignited' || undercutNear20MA) && !k.stopRiskHigh;
+
+  // Mid-Term (2~6 months, 60MA Rising + Fundamental Growth + MACD Medium Trend) metrics
+  const midSig = k.midSignalType;
+  const undercutNear60MA = Boolean(s.undercutReversal && k.ma60 !== null && k.close >= +(k.ma60 * 0.97).toFixed(2) && !k.climaxExcluded);
+  const midBuy = ((midSig === 'buy_a' || midSig === 'buy_b') || undercutNear60MA) && k.liquidityPass && !k.climaxExcluded;
+  const strongGrowth = isETF
+    || (s.revYoY !== null && s.revYoY >= 12)
+    || (s.pe !== null && s.pe > 0 && s.pe <= 25 && (s.revYoY || 0) > 0)
+    || (s.dividendYield !== null && s.dividendYield >= 3.8 && (s.revYoY || 0) > 0);
+  const midMacdBull = Boolean(k.macdBullMomentum);
+
+  s.midFundStrong = gate2Pass && strongGrowth;
+  s.midTrendBull = midMacdBull && (Boolean(k.ma60Rising) || undercutNear60MA);
+  s.midGreen = gate2Pass && midBuy && (gate1Pass || s.midFundStrong);
+  s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
   return s;
+}
+
+// 依據「當前台灣日期對應的法定最晚申報季別與月營收期限」計算合法最低期別（避免 45 天財報空窗期誤殺尚未公布最新季報的好股）
+function getStatutoryMinReportPeriods(now = new Date()) {
+  // Convert to Taiwan local date (UTC+8)
+  const twNow = new Date(now.getTime() + 8 * 3600 * 1000);
+  const westYear = twNow.getUTCFullYear();
+  const rocYear = westYear - 1911;
+  const month = twNow.getUTCMonth() + 1; // 1..12
+  const day = twNow.getUTCDate();        // 1..31
+  const md = month * 100 + day;
+
+  // 台股季報法定申報截止日（含金控/OpenAPI 同步寬限緩衝）：
+  // - 03/31 截止申報去年 Q4 年報（04/05 前容許去年 Q3 財報通過）
+  // - 05/15 截止申報當年 Q1 季報（05/20 前容許去年 Q4 財報通過）
+  // - 08/14 (金控 08/31) 截止申報當年 Q2 季報（09/02 前容許當年 Q1 財報通過）
+  // - 11/14 (金控 11/29) 截止申報當年 Q3 季報（12/02 前容許當年 Q2 財報通過）
+  let minEpsYear = rocYear;
+  let minEpsQuarter = 3;
+  if (md <= 405) {
+    minEpsYear = rocYear - 1;
+    minEpsQuarter = 3;
+  } else if (md <= 520) {
+    minEpsYear = rocYear - 1;
+    minEpsQuarter = 4;
+  } else if (md <= 902) {
+    minEpsYear = rocYear;
+    minEpsQuarter = 1;
+  } else if (md <= 1202) {
+    minEpsYear = rocYear;
+    minEpsQuarter = 2;
+  } else {
+    minEpsYear = rocYear;
+    minEpsQuarter = 3;
+  }
+
+  // 月營收法定每月 10 日前申報上月營收（含假日與 OpenAPI 緩衝至 15 日：15 日前容許 M-2 月，16 日起要求 M-1 月）
+  const curMonthSerial = rocYear * 12 + month;
+  const minRevMonthSerial = day <= 15 ? (curMonthSerial - 2) : (curMonthSerial - 1);
+
+  return {
+    minQuarterSerial: minEpsYear * 4 + minEpsQuarter,
+    minRevMonthSerial
+  };
+}
+
+// Shared Position Sizing helper (模組 4-3 公式：供 LINE Bot 推播與後端共用)
+export function calculateSuggestedPosition(close, stopPrice, opts = {}) {
+  const capital = Number(opts.capital) > 0 ? Number(opts.capital) : (Number(process.env.DEFAULT_CAPITAL) || 1000000);
+  const riskPct = Number(opts.riskPct) > 0 ? Number(opts.riskPct) : 1.5;
+  const maxPosPct = Number(opts.maxPosPct) > 0 ? Number(opts.maxPosPct) : 25;
+
+  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || close <= stopPrice) {
+    return { valid: false, lotsText: '無效停損', shares: 0, lots: 0, odd: 0, investAmt: 0, estLossAmt: 0, capital, riskPct, maxPosPct };
+  }
+  const maxLossBudget = capital * (riskPct / 100);
+  const perShareRisk = (close - stopPrice) + (close * 0.006);
+  if (perShareRisk <= 0) {
+    return { valid: false, lotsText: '無效停損', shares: 0, lots: 0, odd: 0, investAmt: 0, estLossAmt: 0, capital, riskPct, maxPosPct };
+  }
+
+  const sharesByRisk = Math.floor(maxLossBudget / perShareRisk);
+  const sharesByCap = Math.floor((capital * (maxPosPct / 100)) / close);
+  const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
+  const lots = Math.floor(shares / 1000);
+  const odd = shares % 1000;
+  const investAmt = Math.round(shares * close);
+  const estLossAmt = Math.round(shares * perShareRisk);
+
+  return {
+    valid: true,
+    shares,
+    lots,
+    odd,
+    lotsText: `${lots} 張 ${odd} 股`,
+    investAmt,
+    estLossAmt,
+    capital,
+    riskPct,
+    maxPosPct
+  };
 }
 
 // Shared Trailing-Stop (移動停利：支援 🏃短波段 與 🐢中線大波段 兩種寬度) evaluator
@@ -1269,17 +1380,8 @@ export async function buildScreenerData(forceRefresh = false) {
   const candidates = [];
   const searchIndex = [];
 
-  // Determine current mainstream financial statement period & revenue month to exclude stale/expired reports
-  let maxEpsKey = 0;
-  let maxRevKey = 0;
-  for (const st of allStocksMap.values()) {
-    if (st.epsYear && st.epsQuarter) {
-      const ek = st.epsYear * 10 + st.epsQuarter;
-      if (ek > maxEpsKey) maxEpsKey = ek;
-    }
-    const rk = parseNum(st.revMonth);
-    if (rk && rk > maxRevKey) maxRevKey = rk;
-  }
+  // 依據「當前日期對應的法定最晚申報季別與月營收期限」檢查財報時效，避免 45 天公布期內因少數公司搶先公布而誤殺合法上一季好股
+  const { minQuarterSerial, minRevMonthSerial } = getStatutoryMinReportPeriods(new Date());
 
   for (const stock of allStocksMap.values()) {
     const isCommonStock = /^[1-9]\d{3}$/.test(stock.code);
@@ -1293,15 +1395,18 @@ export async function buildScreenerData(forceRefresh = false) {
       industry: stock.industry || (isETF ? 'ETF' : '一般股票')
     });
 
-    // 【模組 2-5：基本面獲利確認】
-    // 1. 近四季累計 EPS > 0（證交所/櫃買官方 PE > 0 即代表近四季累計 EPS 為正）且當期累計 EPS > 0
-    // 2. 營業利益率 (opMargin) > 0（本業賺錢；金融保險業無營業利益欄位時以 EPS 與 YoY 把關）
-    // 3. 最新月營收年增率 (revYoY) > 0
-    // 4. 排除過期舊財報（財報季別不得落後市場最新季別超過 1 季、月營收不得落後超過 2 個月）
-    const epsKey = (stock.epsYear && stock.epsQuarter) ? (stock.epsYear * 10 + stock.epsQuarter) : 0;
-    const revKey = parseNum(stock.revMonth) || 0;
-    const epsFresh = maxEpsKey === 0 || (epsKey >= maxEpsKey - 1);
-    const revFresh = maxRevKey === 0 || (revKey >= maxRevKey - 2);
+    // 【模組 2-5：基本面獲利確認（法定申報期容錯）】
+    const qSerial = (stock.epsYear && stock.epsQuarter) ? (stock.epsYear * 4 + stock.epsQuarter) : 0;
+    const revStr = String(stock.revMonth || '').trim();
+    let revSerial = 0;
+    if (/^\d{5}$/.test(revStr)) {
+      revSerial = Number(revStr.slice(0, 3)) * 12 + Number(revStr.slice(3, 5));
+    } else if (/^\d{4}$/.test(revStr)) {
+      revSerial = Number(revStr.slice(0, 2)) * 12 + Number(revStr.slice(2, 4));
+    }
+
+    const epsFresh = qSerial > 0 && qSerial >= minQuarterSerial;
+    const revFresh = revSerial > 0 && revSerial >= minRevMonthSerial;
     stock.isFreshReport = epsFresh && revFresh;
 
     const trailing4QPositive = stock.pe !== null && stock.pe > 0;
@@ -1365,7 +1470,7 @@ export async function buildScreenerData(forceRefresh = false) {
     const eng = s.kline.engineStatus;
     const gate2Pass = /^00/.test(s.code) || s.fundamentalPass;
 
-    const signalBoost = sig === 'buy_a' ? 100 : sig === 'buy_b' ? 85 : sig === 'hold' ? 40 : sig === 'overheated' ? 10 : -35;
+    const signalBoost = sig === 'buy_a' ? 100 : sig === 'undercut_buy' ? 92 : sig === 'buy_b' ? 85 : sig === 'hold' ? 40 : sig === 'overheated' ? 10 : -35;
     const resonanceBoost = s.kline.kdMacdResonance ? 48 : (eng === 'ignited' ? 30 : eng === 'cruising' ? 8 : -18);
     const whaleBoost = s.whaleLock === 'heavy' ? 42 : s.whaleLock === 'mild' ? 22 : 0;
     const undercutBoost = s.undercutReversal ? 32 : 0;

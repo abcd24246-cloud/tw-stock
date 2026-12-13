@@ -8,7 +8,8 @@ import {
   getPositions,
   savePositions,
   fetchMarketWeather,
-  evaluatePositionTrailing
+  evaluatePositionTrailing,
+  calculateSuggestedPosition
 } from './dataEngine.mjs';
 import {
   isCloudMemoryConfigured,
@@ -143,40 +144,63 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
   const fundOk = isETF || s.fundamentalPass;
   const stopPrice = k.swingStopLoss ?? k.suggestedStopLoss;
   const riskPct = k.stopRiskPct ?? +(((k.close - stopPrice) / k.close) * 100).toFixed(2);
-  const riskWarn = riskPct > 8 ? ` ⚠️(>8%不宜追高)` : ` (${riskPct}%)`;
+  const riskWarn = riskPct > 8 ? ` ⚠️(風險 ${riskPct.toFixed(1)}% >8%不宜追高)` : ` (風險 ${riskPct.toFixed(1)}%)`;
   const riskGap = Math.max(k.close - stopPrice, k.close * 0.03);
   const targetPrice = +(k.close + riskGap * 2).toFixed(2);
   const sign = k.change > 0 ? '+' : '';
+  const undercutPass = Boolean(s.undercutEntryPass || (s.undercutReversal && k.ma20 !== null && k.close >= k.ma20 * 0.97 && !k.climaxExcluded));
+  const sz = calculateSuggestedPosition(k.close, stopPrice);
+  const posLine = sz.valid
+    ? `📦 建議買進：${sz.lotsText}（投入 ${fmtInt(sz.investAmt)} 元／停損虧 -${fmtInt(sz.estLossAmt)} 元）`
+    : `📦 建議買進：無效停損`;
 
   let light = '🟡 黃燈：已漲一段別追高（有貨續抱）';
   let guide = [
     `⏳ 空手等跌回：${fmtNum(k.ma20)}～${fmtNum(k.ma20 * 1.04)} 元`,
-    `🛑 前低停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
-    `🎯 首波收割價：約 ${fmtNum(targetPrice)} 元`
+    `🛑 建議停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
+    `🎯 首波收割價：約 ${fmtNum(targetPrice)} 元`,
+    posLine
   ].join('\n');
 
-  if (sig === 'below') {
+  if (k.climaxExcluded) {
+    light = '🚫 紅燈警戒：爆量出貨嫌疑（已剔除）';
+    guide = [
+      `🚫 空手建議：${k.climaxExcludeReason || '爆量留長上影/收黑/乖離過大'}`,
+      `🛑 建議停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
+      `👀 觀察重點：爆量高點未站穩前切勿進場`
+    ].join('\n');
+  } else if ((sig === 'buy_a' || sig === 'buy_b' || sig === 'undercut_buy' || undercutPass) && fundOk) {
+    const allPass = (s.trustStreak >= 2 || s.foreignStreak >= 2) || undercutPass;
+    const isPower = allPass && (k.kdMacdResonance || k.engineStatus === 'ignited' || undercutPass) && riskPct <= 8;
+    light = (undercutPass && k.close <= k.ma20)
+      ? '⚡ 破底翻綠燈：洗盤收復前低＋法人轉買！（月線-3%內）'
+      : isPower
+        ? '⭐ 強力綠燈：動能共振＋大戶買進！'
+        : allPass
+          ? '🟢 綠燈：現在可考慮買進！（三關過關）'
+          : '🟢 綠燈：靠近藍色起漲線（買點區）';
+    guide = [
+      `📥 參考買進價：${fmtNum(k.close)} 元附近`,
+      `🛑 建議停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
+      `🎯 首波目標價：${fmtNum(targetPrice)} 元（賺8%~15%啟動移動停利）`,
+      posLine
+    ].join('\n');
+  } else if (sig === 'below') {
     light = '🔴 紅燈：破線別買！（手上有貨該賣出）';
     guide = [
       `🚫 空手建議：正在走下坡，千萬別買！`,
-      `🚨 前低停損線：${fmtNum(stopPrice)} 元（前20日低 ${fmtNum(k.swingLow20)}）`,
-      `👀 轉強條件：等站回 ${fmtNum(k.ma20)} 元以上再看`
+      `🛑 建議停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
+      `👀 轉強條件：等站回 ${fmtNum(k.ma20)} 元且均線翻揚再看`
     ].join('\n');
-  } else if ((sig === 'buy_a' || sig === 'buy_b') && fundOk) {
-    const allPass = s.trustStreak >= 2 || s.foreignStreak >= 2;
-    const isPower = allPass && k.engineStatus === 'ignited';
-    light = isPower
-      ? '⭐ 強力綠燈：雙引擎點火＋大戶買進！'
-      : allPass
-        ? '🟢 綠燈：現在可考慮買進！（三關過關）'
-        : '🟢 綠燈：靠近藍色起漲線（買點區）';
+  } else if (sig === 'flat_ma') {
+    light = '🟡 黃燈：站上月線但月線尚未翻揚（防假反彈）';
     guide = [
-      `📥 參考買進價：${fmtNum(k.close)} 元附近`,
-      `🛑 前低停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
-      `🎯 首波目標價：${fmtNum(targetPrice)} 元（賺8%~15%自動啟動移動停利）`
+      `⏳ 空手建議：等 20MA 斜率翻正向上再買`,
+      `🛑 建議停損價：${fmtNum(stopPrice)} 元${riskWarn}`,
+      posLine
     ].join('\n');
   } else if (!fundOk) {
-    light = '🟡 黃燈：公司近期營收/獲利偏弱，先觀望';
+    light = '🟡 黃燈：公司近期獲利/營益率/營收未過關，先觀望';
   }
 
   const instNote = s.whaleLabel
@@ -206,7 +230,13 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
     ? `\n🔴 指數空頭警戒：目前大盤/櫃買偏弱，想買請減半資金或先觀望！`
     : pullWarn;
 
+  const mktHeader = marketWeather?.taiex
+    ? `🏛️ 加權 ${marketWeather.taiex.lightLabel} ｜ 🏪 櫃買 ${marketWeather.otc?.lightLabel || '--'}` +
+      (marketWeather.tsmcPullAlert ? `\n⚠️ 拉積盤警戒：中小型股建議縮減部位` : '')
+    : '';
+
   return [
+    ...(mktHeader ? [mktHeader, `━━━━━━━━━━━━━━`] : []),
     `📊 ${s.code} ${s.name}`,
     `現價：${fmtNum(k.close)} 元 (${sign}${k.changePct.toFixed(2)}%)`,
     `${light}${weatherWarn}`,
@@ -226,12 +256,14 @@ export function formatSingleStockLineMsg(s, marketWeather = null) {
 export async function buildDailyReportText(universe, positionsInput = null) {
   const positions = Array.isArray(positionsInput) ? positionsInput : (await getPositions(true));
   const w = universe.marketWeather || (await fetchMarketWeather(false));
+  const tx = w?.taiex || {};
+  const ot = w?.otc || {};
   const lines = [
     `🚦【台股紅綠燈】收盤提醒日報`,
-    `📈 最新股價日：${universe.latestPriceDate || w?.lastDate || '--'}`,
-    `🏦 最新籌碼日：${universe.latestInstDate}`,
-    `📊 加權：${w?.taiex?.lightLabel || '--'} ｜ 櫃買OTC：${w?.otc?.lightLabel || '--'}`,
-    ...(w?.tsmcPullAlert ? [`⚠️ 拉積盤警戒：中小型股建議縮減部位`] : []),
+    `📈 最新股價日：${universe.latestPriceDate || w?.lastDate || '--'} ｜ 🏦 籌碼日：${universe.latestInstDate}`,
+    `🏛️ 加權：${tx.lightLabel || '--'} (${fmtNum(tx.close, 0)}｜斜率 ${tx.ma60Slope > 0 ? '+' : ''}${tx.ma60Slope ?? '--'})`,
+    `🏪 櫃買OTC：${ot.lightLabel || '--'} (${fmtNum(ot.close, 2)}｜斜率 ${ot.ma60Slope > 0 ? '+' : ''}${ot.ma60Slope ?? '--'})`,
+    ...(w?.tsmcPullAlert ? [`⚠️ 拉積盤警戒：中小型股建議縮減部位！`] : []),
     `━━━━━━━━━━━━━━`
   ];
 
@@ -283,13 +315,9 @@ export async function buildDailyReportText(universe, positionsInput = null) {
     lines.push(`━━━━━━━━━━━━━━`);
   }
 
-  // Section 2: Today's Green-Light Buy Candidates (prioritize ⭐ Power Green & 🐋 Whale Lock)
+  // Section 2: Today's Green-Light Buy Candidates (includes >= 20MA*0.97 Undercut Reversals, MV5>500, Climax filters)
   const greenList = universe.stocks
-    .filter(s => {
-      if (!s.kline || (!s.fundamentalPass && !/^00/.test(s.code))) return false;
-      const sig = s.kline.signalType;
-      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b');
-    })
+    .filter(s => Boolean(s.all3GatesPass))
     .sort((a, b) => (Number(Boolean(b.powerGreen)) - Number(Boolean(a.powerGreen))) || (b.totalRankScore - a.totalRankScore))
     .slice(0, 5);
 
@@ -297,18 +325,29 @@ export async function buildDailyReportText(universe, positionsInput = null) {
     lines.push(`🟢 今日現在可買清單：\n今天剛好沒有過關的綠燈買點股，空手忍住不亂買就是保護本金！`);
   } else {
     lines.push(`🟢 今日「現在可買」綠燈精選（前 ${greenList.length} 檔）：`);
+    lines.push(`(倉位基準：100萬資金｜單筆風險1.5%｜單檔上限25%)`);
     for (const s of greenList) {
       const k = s.kline;
-      const stopP = k.suggestedStopLoss;
-      const targetP = +(k.close + Math.max(k.close - stopP, k.close * 0.03) * 2).toFixed(2);
-      const star = s.powerGreen ? '⭐強力綠燈 ' : '🟢 ';
+      const stopP = k.swingStopLoss ?? k.suggestedStopLoss;
+      const riskPct = k.stopRiskPct ?? (k.close > 0 ? +(((k.close - stopP) / k.close) * 100).toFixed(2) : 0);
+      const riskStr = riskPct > 8 ? `風險 ${riskPct.toFixed(1)}% ⚠️>8%勿追` : `風險 ${riskPct.toFixed(1)}%`;
+      const sz = calculateSuggestedPosition(k.close, stopP);
+      const szStr = sz.valid
+        ? `📦建議買進：${sz.lotsText} (約${fmtInt(sz.investAmt)}元)`
+        : `📦建議買進：無效停損`;
+      const star = (s.undercutEntryPass && k.close <= k.ma20)
+        ? '⚡破底翻綠燈 '
+        : (s.powerGreen ? '⭐強力綠燈 ' : '🟢 ');
       const tags = [
+        s.undercutReversal ? '⚡破底翻+法人買' : '',
+        k.climaxWarning ? '⚠️爆量過熱(防隔日震盪)' : '',
         s.whaleLabel || '',
-        k.engineStatus === 'ignited' ? '🔥雙引擎' : ''
+        k.kdMacdResonance ? '🔥KD低檔+MACD共振' : (k.engineStatus === 'ignited' ? '⚡動能續強' : '')
       ].filter(Boolean).join('・');
       lines.push(
         `• ${star}${s.code} ${s.name}（現價 ${fmtNum(k.close)} 元）${tags ? `\n  [${tags}]` : ''}\n` +
-        `  🛑跌破 ${fmtNum(stopP)} 賣 ／ 🎯首波 ${fmtNum(targetP)}`
+        `  🛑停損 ${fmtNum(stopP)} 元 (${riskStr})\n` +
+        `  ${szStr}`
       );
     }
   }
@@ -371,29 +410,38 @@ export async function handleLineWebhookEvents(events = []) {
 
       if (['中線', '季線', '長波段'].includes(text)) {
         const universe = await buildScreenerData(false);
+        const w = universe.marketWeather || {};
         const midList = universe.stocks
           .filter(s => s.midGreen && s.kline?.ma60)
           .sort((a, b) => (Number(Boolean(b.midPowerGreen)) - Number(Boolean(a.midPowerGreen))) || (b.totalRankScore - a.totalRankScore))
           .slice(0, 6);
         const msgLines = [
           `🐢【中線大波段】季線生命線精選`,
-          `（適合抱 2～6 個月，不每天盯盤）`,
-          `${universe.marketWeather?.headline || ''}`,
+          `🏛️ 加權：${w?.taiex?.lightLabel || '--'} ｜ 🏪 櫃買：${w?.otc?.lightLabel || '--'}`,
+          ...(w?.tsmcPullAlert ? [`⚠️ 拉積盤警戒：中小型股建議縮減部位！`] : []),
           `━━━━━━━━━━━━━━`
         ];
         if (midList.length === 0) {
-          msgLines.push(`今天剛好沒有符合「靠近60日生命線＋業績成長」的中線好買點，耐心等待最安全！`);
+          msgLines.push(`今天剛好沒有符合「站穩上揚60日生命線＋業績成長」的中線好買點，耐心等待最安全！`);
         } else {
+          msgLines.push(`(倉位基準：100萬資金｜單筆風險1.5%｜單檔上限25%)`);
           for (const s of midList) {
             const k = s.kline;
-            const stopP = k.midStopLoss;
-            const targetP = +(k.close + Math.max(k.close - stopP, k.close * 0.05) * 2.5).toFixed(2);
+            const stopP = k.midStopLoss ?? k.swingStopLoss ?? k.suggestedStopLoss;
+            const riskPct = k.close > 0 ? +(((k.close - stopP) / k.close) * 100).toFixed(2) : 0;
+            const riskStr = riskPct > 8 ? `風險 ${riskPct.toFixed(1)}% ⚠️>8%勿追` : `風險 ${riskPct.toFixed(1)}%`;
+            const sz = calculateSuggestedPosition(k.close, stopP);
             const tag = s.midPowerGreen ? '⭐強力中線 ' : '🐢 ';
-            const revStr = s.revYoY !== null ? `營收+${s.revYoY.toFixed(0)}%` : 'ETF';
+            const extraTags = [
+              s.revYoY !== null ? `營收+${s.revYoY.toFixed(0)}%` : 'ETF',
+              s.undercutReversal ? '⚡破底翻+法人買' : '',
+              k.climaxWarning ? '⚠️爆量過熱' : ''
+            ].filter(Boolean).join('・');
             msgLines.push(
               `• ${tag}${s.code} ${s.name}（現價 ${fmtNum(k.close)}）\n` +
-              `  [${revStr} ｜ 季線 ${fmtNum(k.ma60)}]\n` +
-              `  🛑破 ${fmtNum(stopP)} 賣 ／ 🎯大波段 ${fmtNum(targetP)}`
+              `  [${extraTags}｜季線 ${fmtNum(k.ma60)}]\n` +
+              `  🛑停損 ${fmtNum(stopP)} (${riskStr})\n` +
+              `  📦建議買進：${sz.valid ? `${sz.lotsText} (約${fmtInt(sz.investAmt)}元)` : '無效停損'}`
             );
           }
         }

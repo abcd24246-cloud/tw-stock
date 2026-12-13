@@ -421,6 +421,14 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
   const buyZoneLow = k.ma20;
   const buyZoneHigh = +(k.ma20 * 1.04).toFixed(2);
 
+  const undercutPass = Boolean(
+    s.undercutReversal &&
+    k.ma20 !== null &&
+    k.close >= +(k.ma20 * 0.97).toFixed(2) &&
+    (k.bias20 === null || k.bias20 <= 10) &&
+    !k.climaxExcluded
+  );
+
   if (sig === 'climax_out') {
     return {
       color: 'red',
@@ -437,6 +445,66 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
       p3Label: '👀 觀察重點',
       p3Val: '爆量高點未過不碰',
       p3Sub: '切勿接主力出貨籌碼',
+      stopPrice,
+      targetPrice
+    };
+  }
+
+  if ((sig === 'buy_a' || sig === 'buy_b' || sig === 'undercut_buy' || undercutPass) && fundOk) {
+    const allPass = (s.trustStreak >= 2 || s.foreignStreak >= 2) || (undercutPass && (s.trustTodayLots > 0 || s.foreignTodayLots > 0 || s.trustStreak >= 1 || s.foreignStreak >= 1));
+    const isIgnited = k.engineStatus === 'ignited' || k.kdMacdResonance;
+    const isCooling = k.engineStatus === 'cooling' || k.engineStatus === 'overheated_turn';
+    const isPower = allPass && (isIgnited || undercutPass) && !stopRiskHigh;
+    const pullNote = (state.marketWeather?.tsmcPullAlert && s.market === 'TPEX')
+      ? ' ⚠️（拉積盤警戒中：上櫃中小型股建議縮減買進股數！）'
+      : '';
+    const stormWarn = state.marketWeather?.status === 'storm'
+      ? ' ⚠️（注意：目前大盤/櫃買亮紅燈偏空，想買建議減半資金或先模擬練習！）'
+      : pullNote;
+    const whaleNote = s.whaleLabel ? `、而且【${s.whaleLabel}】` : '';
+    const undercutNote = s.undercutReversal ? '、觸發【⚡破底翻＋法人轉買】（洗盤跌破前20日低點後強勢收回）' : '';
+    const engineNote = k.kdMacdResonance
+      ? '、KD低檔＋MACD動能共振🔥'
+      : isIgnited
+        ? '、多頭動能延續🔥'
+        : isCooling
+          ? '（小提醒：短線 KD/MACD 仍在整理，可小量分批）'
+          : '';
+
+    const isUndercutBelowMa = undercutPass && k.close <= k.ma20;
+    return {
+      color: 'green',
+      badge: isUndercutBelowMa
+        ? '⚡ 破底翻綠燈(月線-3%內)'
+        : isPower
+          ? '⭐ 強力綠燈(動能共振)'
+          : allPass
+            ? '🟢 現在可買(三關過關)'
+            : '🟢 買點出現(靠近起漲線)',
+      headline: isUndercutBelowMa
+        ? '⚡ 破底翻綠燈：洗盤跌破前低後收回 ＋ 法人轉買！（守穩月線 -3% 內轉折買點）'
+        : isPower
+          ? '⭐ 強力綠燈：動能共振 ＋ 大戶買進！（高勝率買點）'
+          : allPass
+            ? '🟢 綠燈：現在可以考慮買進！（大戶買進＋公司賺錢＋好買點）'
+            : '🟢 綠燈：價格來到買點區！（靠近藍色起漲線，不追高好位置）',
+      reason: isUndercutBelowMa
+        ? `近3日出現【⚡破底翻＋法人轉買】！雖然現價（${fmtNum(k.close)} 元）略低於月線（${fmtNum(k.ma20)} 元，位於 -3% 容許轉折區內），但主力洗盤後已站回前低之上且公司有賺錢，停損守前低很近！${stormWarn}`
+        : allPass
+          ? `大戶正在買進${whaleNote}${undercutNote}、公司獲利與營益率過關${engineNote}，股價（${fmtNum(k.close)} 元）站穩上揚月線（${fmtNum(k.ma20)} 元）！${stormWarn}`
+          : `股價（${fmtNum(k.close)} 元）站穩上揚月線（${fmtNum(k.ma20)} 元）${undercutNote}${engineNote}。${instOk ? '' : '（目前大戶還沒明顯連買，小量試單即可）'}${stormWarn}`,
+      p1Label: '📥 哪裡買？（建議買進價）',
+      p1Val: `${fmtNum(k.close)} 元 附近`,
+      p1Sub: isUndercutBelowMa
+        ? `破底翻轉折區（>= 月線×0.97 = ${fmtNum(k.ma20 * 0.97)} 元）`
+        : `理想不追高區間：${fmtNum(buyZoneLow)} ～ ${fmtNum(buyZoneHigh)} 元`,
+      p2Label: '🛑 建議停損價（前20日低點 × 0.985）',
+      p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
+      p2Sub: stopSubText,
+      p2Warn: stopRiskHigh,
+      p3Label: '🎯 漲到幾元賺錢賣？（目標＋移動停利）',
+      p3Val: `首波目標 ${fmtNum(targetPrice)} 元`,
+      p3Sub: `登記管家後，漲超過 8%~15% 會自動幫你往上墊高保底線！`,
       stopPrice,
       targetPrice
     };
@@ -479,55 +547,6 @@ function getTrafficLight(s, horizon = state.strategyHorizon) {
       p3Label: '👀 下次轉強觀察價',
       p3Val: `站回 ${fmtNum(k.ma20)} 元`,
       p3Sub: '沒站回去前都不碰',
-      stopPrice,
-      targetPrice
-    };
-  }
-
-  if ((sig === 'buy_a' || sig === 'buy_b') && fundOk) {
-    const allPass = s.trustStreak >= 2 || s.foreignStreak >= 2;
-    const isIgnited = k.engineStatus === 'ignited';
-    const isCooling = k.engineStatus === 'cooling' || k.engineStatus === 'overheated_turn';
-    const isPower = allPass && isIgnited && !stopRiskHigh;
-    const pullNote = (state.marketWeather?.tsmcPullAlert && s.market === 'TPEX')
-      ? ' ⚠️（拉積盤警戒中：上櫃中小型股建議縮減買進股數！）'
-      : '';
-    const stormWarn = state.marketWeather?.status === 'storm'
-      ? ' ⚠️（注意：目前大盤/櫃買亮紅燈偏空，想買建議減半資金或先模擬練習！）'
-      : pullNote;
-    const whaleNote = s.whaleLabel ? `、而且【${s.whaleLabel}】` : '';
-    const undercutNote = s.undercutReversal ? '、出現【⚡破底翻＋法人轉買】強勢洗盤訊號' : '';
-    const engineNote = isIgnited
-      ? '、KD＋MACD 雙引擎同步點火🔥'
-      : isCooling
-        ? '（小提醒：短線引擎 KD/MACD 還在休息降溫，可小量試單或等紅K棒更穩）'
-        : '';
-
-    return {
-      color: 'green',
-      badge: isPower
-        ? '⭐ 強力綠燈(雙引擎點火)'
-        : allPass
-          ? '🟢 現在可買(三關過關)'
-          : '🟢 買點出現(靠近起漲線)',
-      headline: isPower
-        ? '⭐ 強力綠燈：雙引擎點火 ＋ 大戶連買！（高勝率買點）'
-        : allPass
-          ? '🟢 綠燈：現在可以考慮買進！（大戶連買＋公司賺錢＋好買點）'
-          : '🟢 綠燈：價格來到買點區！（靠近藍色起漲線，不追高好位置）',
-      reason: allPass
-        ? `大戶正在連續買進${whaleNote}${undercutNote}、公司有賺錢${engineNote}，股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元）！${stormWarn}`
-        : `股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元）${undercutNote}${engineNote}。${instOk ? '' : '（目前大戶還沒明顯連買，小量試單即可）'}${stormWarn}`,
-      p1Label: '📥 哪裡買？（建議買進價）',
-      p1Val: `${fmtNum(k.close)} 元 附近`,
-      p1Sub: `理想不追高區間：${fmtNum(buyZoneLow)} ～ ${fmtNum(buyZoneHigh)} 元`,
-      p2Label: '🛑 建議停損價（前20日低點 × 0.985）',
-      p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
-      p2Sub: stopSubText,
-      p2Warn: stopRiskHigh,
-      p3Label: '🎯 漲到幾元賺錢賣？（目標＋移動停利）',
-      p3Val: `首波目標 ${fmtNum(targetPrice)} 元`,
-      p3Sub: `登記管家後，漲超過 8%~15% 會自動幫你往上墊高保底線！`,
       stopPrice,
       targetPrice
     };
@@ -848,7 +867,8 @@ function getFilteredStocks() {
 
     if (isMid) {
       const midSig = s.kline.midSignalType;
-      const midSlopeOk = Boolean(s.kline.ma60Rising) && s.kline.close > (s.kline.ma60 || Infinity);
+      const midUndercutOk = Boolean(s.undercutReversal && s.kline.ma60 !== null && s.kline.close >= s.kline.ma60 * 0.97);
+      const midSlopeOk = (Boolean(s.kline.ma60Rising) && s.kline.close > (s.kline.ma60 || Infinity)) || midUndercutOk;
       if (tab === 'sop_buy') return Boolean(s.midGreen) && midSlopeOk;
       if (tab === 'power_green') return Boolean(s.midPowerGreen) && midSlopeOk;
       if (tab === 'wait_pullback') return midSig === 'overheated';
@@ -858,12 +878,21 @@ function getFilteredStocks() {
     const sig = s.kline.signalType;
     const slopeAndAboveOk = Boolean(s.kline.ma20Rising) && s.kline.close > (s.kline.ma20 || Infinity);
     const isBuySignal = (sig === 'buy_a' && dynVol.volBreakoutPass) || sig === 'buy_b';
+    // 放寬「⚡ 破底翻+法人買」均線位階限制：收盤價 >= 20MA * 0.97 亦允許通過篩選！
+    const undercutPass = Boolean(
+      s.undercutReversal &&
+      s.kline.ma20 !== null &&
+      s.kline.close >= s.kline.ma20 * 0.97 &&
+      (s.kline.bias20 === null || s.kline.bias20 <= 10)
+    );
+    const instPass = (s.trustStreak >= 2 || s.foreignStreak >= 2)
+      || (undercutPass && (s.trustTodayLots > 0 || s.foreignTodayLots > 0 || s.trustStreak >= 1 || s.foreignStreak >= 1));
 
     if (tab === 'sop_buy') {
-      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && slopeAndAboveOk && isBuySignal;
+      return instPass && ((slopeAndAboveOk && isBuySignal) || undercutPass);
     }
     if (tab === 'power_green') {
-      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && slopeAndAboveOk && isBuySignal && (s.kline.kdMacdResonance || s.kline.engineStatus === 'ignited') && !s.kline.stopRiskHigh;
+      return instPass && ((slopeAndAboveOk && isBuySignal && (s.kline.kdMacdResonance || s.kline.engineStatus === 'ignited')) || undercutPass) && !s.kline.stopRiskHigh;
     }
     if (tab === 'wait_pullback') {
       return sig === 'overheated';
@@ -1210,11 +1239,11 @@ function computeChartSignals(bars, currentSignalType, maKey = 'ma20') {
 
   const lastIdx = bars.length - 1;
   const hasRecentBuy = markers.some(m => m.type === 'buy' && lastIdx - m.idx <= 2);
-  if ((currentSignalType === 'buy_a' || currentSignalType === 'buy_b') && !hasRecentBuy) {
+  if ((currentSignalType === 'buy_a' || currentSignalType === 'buy_b' || currentSignalType === 'undercut_buy') && !hasRecentBuy) {
     markers.push({
       idx: lastIdx,
       type: 'buy',
-      text: '★今買點'
+      text: currentSignalType === 'undercut_buy' ? '★破底翻' : '★今買點'
     });
   }
 
