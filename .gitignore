@@ -1,0 +1,7 @@
+node_modules/
+data/cache/
+data/positions.json
+data/watchlist.json
+Obsidian/
+.DS_Store
+*.log

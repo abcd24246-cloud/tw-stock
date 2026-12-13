@@ -1,0 +1,12 @@
+{
+  "name": "tw-stock-screener",
+  "version": "1.0.0",
+  "description": "台股每天晚上 10 分鐘波段選股器（籌碼面 + 基本面 + 20MA月線買賣點 + 停損試算）",
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

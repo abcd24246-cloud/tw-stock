@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: tw-stock-screener
+    runtime: node
+    plan: free
+    buildCommand: echo "Ready"
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production

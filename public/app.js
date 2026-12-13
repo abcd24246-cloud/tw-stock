@@ -1,0 +1,1094 @@
+const state = {
+  stocks: [],
+  watchlist: [],
+  positions: [],
+  searchIndex: [],
+  activeTab: 'sop_buy',
+  onlyFundPass: true,
+  showExtraMA: false,
+  selectedCode: null,
+  selectedStock: null,
+  lastSuggestedShares: 100
+};
+
+const el = (id) => document.getElementById(id);
+
+function fmtNum(n, digits = 2) {
+  if (n === null || n === undefined || Number.isNaN(n)) return '--';
+  return Number(n).toLocaleString('zh-TW', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits
+  });
+}
+
+function fmtInt(n) {
+  if (n === null || n === undefined || Number.isNaN(n)) return '--';
+  return Math.round(Number(n)).toLocaleString('zh-TW');
+}
+
+function marketName(m) {
+  return m === 'TPEX' ? '上櫃' : '上市';
+}
+
+const LS_WATCHLIST = 'tw_screener_watchlist_v1';
+const LS_POSITIONS = 'tw_screener_positions_v1';
+
+function readLocalJson(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalJson(key, val) {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {}
+}
+
+// Compute traffic-light classification for any stock in plain beginner terms
+function getTrafficLight(s) {
+  const k = s.kline;
+  if (!k || k.ma20 === null) {
+    return {
+      color: 'yellow',
+      badge: '🟡 資料不足先觀望',
+      headline: '🟡 黃燈：剛上市資料不足，先觀望不買',
+      reason: '這檔股票交易天數還不夠畫出藍色月線，新手先跳過看別檔。'
+    };
+  }
+
+  const sig = k.signalType;
+  const isETF = /^00/.test(s.code);
+  const fundOk = isETF || s.fundamentalPass;
+  const instOk = s.trustStreak >= 2 || s.foreignStreak >= 2 || (s.trustTodayLots > 0 && s.foreignTodayLots > 0);
+  const stopPrice = k.suggestedStopLoss;
+  const riskGap = Math.max(k.close - stopPrice, k.close * 0.03);
+  const targetPrice = +(k.close + riskGap * 2).toFixed(2);
+  const buyZoneLow = k.ma20;
+  const buyZoneHigh = +(k.ma20 * 1.04).toFixed(2);
+
+  if (sig === 'below') {
+    return {
+      color: 'red',
+      badge: '🔴 破線別買(有貨該賣)',
+      headline: '🔴 紅燈：現在不能買！（手上有這檔的人，該賣出下車）',
+      reason: `目前股價（${fmtNum(k.close)} 元）已經跌到藍色月線（${fmtNum(k.ma20)} 元）下面，正在走下坡，千萬別去接掉下來的刀子！`,
+      p1Label: '🚫 空手可以買嗎？',
+      p1Val: '千萬別買！',
+      p1Sub: `等哪天重新站回 ${fmtNum(k.ma20)} 元以上再看`,
+      p2Label: '🚨 手上已有這檔怎麼辦？',
+      p2Val: `建議賣出（現價 ${fmtNum(k.close)}）`,
+      p2Sub: `已跌破藍線 ${fmtNum(k.ma20)} 元防守區`,
+      p3Label: '👀 下次轉強觀察價',
+      p3Val: `站回 ${fmtNum(k.ma20)} 元`,
+      p3Sub: '沒站回去前都不碰',
+      stopPrice,
+      targetPrice
+    };
+  }
+
+  if ((sig === 'buy_a' || sig === 'buy_b') && fundOk) {
+    const allPass = s.trustStreak >= 2 || s.foreignStreak >= 2;
+    return {
+      color: 'green',
+      badge: allPass ? '🟢 現在可買(三關全過)' : '🟢 買點出現(靠近起漲線)',
+      headline: allPass
+        ? '🟢 綠燈：現在可以考慮買進！（大戶連買＋公司賺錢＋好買點）'
+        : '🟢 綠燈：價格來到買點區！（靠近藍色起漲線，不追高好位置）',
+      reason: allPass
+        ? `大戶（外資或投信）正在連續買進、公司有賺錢，而且股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元），萬一看錯停損很小！`
+        : `股價（${fmtNum(k.close)} 元）剛站上或靠近藍色月線（${fmtNum(k.ma20)} 元），買在這裡離防守底線很近，就算看錯也只會小賠一點點。${instOk ? '' : '（小提醒：目前大戶還沒明顯連買，可小量試單就好）'}`,
+      p1Label: '📥 哪裡買？（建議買進價）',
+      p1Val: `${fmtNum(k.close)} 元 附近`,
+      p1Sub: `理想不追高區間：${fmtNum(buyZoneLow)} ～ ${fmtNum(buyZoneHigh)} 元`,
+      p2Label: '🛑 跌破幾元認賠賣？（保命停損）',
+      p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
+      p2Sub: '看錯就小賠下車，絕不硬撐套牢',
+      p3Label: '🎯 漲到幾元賺錢賣？（目標停利）',
+      p3Val: `漲到 ${fmtNum(targetPrice)} 元 可賣`,
+      p3Sub: `或只要沒跌破藍線(${fmtNum(k.ma20)})就一路抱著賺`,
+      stopPrice,
+      targetPrice
+    };
+  }
+
+  if (!fundOk && (sig === 'buy_a' || sig === 'buy_b')) {
+    return {
+      color: 'yellow',
+      badge: '🟡 財報偏弱先觀望',
+      headline: '🟡 黃燈：線型在買點，但公司最近營收/獲利偏弱，新手先跳過！',
+      reason: `雖然股價站在藍色月線（${fmtNum(k.ma20)} 元）上方，但這家公司最新營收衰退或沒賺錢，新手建議優先挑「有賺錢」的綠燈股比較安全。`,
+      p1Label: '⏳ 空手建議',
+      p1Val: '建議換挑綠燈股',
+      p1Sub: '避開營收衰退或虧損公司更穩',
+      p2Label: '🛑 若已持有・認賠防守價',
+      p2Val: `跌破 ${fmtNum(stopPrice)} 元 賣`,
+      p2Sub: '跌破月線下方務必出場',
+      p3Label: '🎯 若已持有・短線收割價',
+      p3Val: `約 ${fmtNum(targetPrice)} 元`,
+      p3Sub: '有賺可先見好就收',
+      stopPrice,
+      targetPrice
+    };
+  }
+
+  // sig === 'hold' or 'overheated'
+  const isTooHigh = sig === 'overheated';
+  return {
+    color: 'yellow',
+    badge: isTooHigh ? '🟡 漲太高別追(有貨續抱)' : '🟡 已起漲別追(有貨續抱)',
+    headline: isTooHigh
+      ? '🟡 黃燈：漲太遠了先別追買！（空手等降價 ／ 手上有貨繼續抱）'
+      : '🟡 黃燈：已經漲一段囉！（空手等拉回再買 ／ 手上有貨繼續抱著賺）',
+    reason: `目前股價（${fmtNum(k.close)} 元）比藍色月線（${fmtNum(k.ma20)} 元）高了 +${k.bias20}%。現在才衝進去買很容易買在貴貴的山頂！等它休息跌回藍線附近再考慮。`,
+    p1Label: '⏳ 空手想買要等幾元？',
+    p1Val: `等跌回 ${fmtNum(buyZoneLow)}~${fmtNum(buyZoneHigh)}`,
+    p1Sub: '先按上方「☆ 收藏自選」，降價不破線再買',
+    p2Label: '🛑 手上已有這檔・幾元該賣？',
+    p2Val: `跌破 ${fmtNum(stopPrice)} 元 才賣`,
+    p2Sub: '沒跌破前都繼續抱著讓它賺！',
+    p3Label: '🎯 手上已有這檔・收割參考',
+    p3Val: `${fmtNum(targetPrice)} 元（或破藍線賣）`,
+    p3Sub: isTooHigh ? '短線漲很急，也可先賣一半放口袋' : '順風上漲中，不用太早賣飛',
+    stopPrice,
+    targetPrice
+  };
+}
+
+async function loadScreener(refresh = false) {
+  const statusEl = el('status-line');
+  const btnRefresh = el('btn-refresh');
+  btnRefresh.disabled = true;
+  btnRefresh.textContent = '⏳ 更新中...';
+  statusEl.textContent = refresh
+    ? '正在重新連線證交所 / 櫃買中心 / Yahoo 抓取最新收盤價...'
+    : '正在載入台股最新盤後買賣訊號...';
+
+  try {
+    const localWatch = readLocalJson(LS_WATCHLIST);
+    const localPos = readLocalJson(LS_POSITIONS);
+    const extraCodes = [
+      ...(localWatch || []),
+      ...((localPos || []).map(p => p.code))
+    ].filter(Boolean);
+
+    const qs = new URLSearchParams();
+    if (refresh) qs.set('refresh', '1');
+    if (extraCodes.length > 0) qs.set('codes', [...new Set(extraCodes)].join(','));
+
+    const res = await fetch(`/api/screener${qs.toString() ? '?' + qs.toString() : ''}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '載入失敗');
+
+    state.stocks = data.stocks || [];
+    state.watchlist = localWatch !== null ? localWatch : (data.watchlist || []);
+    state.positions = localPos !== null ? localPos : (data.positions || []);
+    writeLocalJson(LS_WATCHLIST, state.watchlist);
+    writeLocalJson(LS_POSITIONS, state.positions);
+    state.searchIndex = data.searchIndex || [];
+
+    statusEl.textContent = `已自動巡邏 ${fmtInt(data.totalScanned)} 檔台股 ｜ 大戶最新資料日：${data.latestInstDate} ｜ 精選追蹤：${state.stocks.length} 檔`;
+
+    renderButler();
+    renderList();
+
+    const visible = getFilteredStocks();
+    // If sop_buy happens to be empty today, still select first stock overall or switch gracefully
+    const toSelect = state.selectedCode
+      ? (state.stocks.find(s => s.code === state.selectedCode) || visible[0] || state.stocks[0])
+      : (visible[0] || state.stocks[0]);
+
+    if (toSelect) {
+      selectStock(toSelect);
+    }
+  } catch (err) {
+    statusEl.textContent = `⚠️ 載入發生錯誤：${err.message}`;
+    el('stock-list').innerHTML = `<div style="padding:20px; color:#fca5a5;">無法載入資料：${err.message}</div>`;
+  } finally {
+    btnRefresh.disabled = false;
+    btnRefresh.textContent = '🔄 更新最新收盤價';
+  }
+}
+
+// Top Automatic Sell/Hold Alert Butler
+function renderButler() {
+  const container = el('butler-body');
+  const summaryEl = el('butler-summary');
+  const positions = state.positions || [];
+
+  if (positions.length === 0) {
+    summaryEl.textContent = '（尚未登記股票）';
+    container.innerHTML = `
+      <div class="butler-empty">
+        💡 你目前還沒有登記任何股票。在下方點選任一檔股票，按綠色的 <b>「➕ 登記買進 / 模擬練習」</b> 按鈕，系統每天就會在這裡用大白話提醒你 <b>「繼續抱著」</b> 還是 <b>「該賣出了」</b>！
+      </div>
+    `;
+    return;
+  }
+
+  let sellAlertCount = 0;
+  let profitAlertCount = 0;
+
+  const cardsHtml = positions.map(p => {
+    const s = state.stocks.find(x => x.code === p.code);
+    const cur = s?.kline?.close ?? p.buyPrice;
+    const ma20 = s?.kline?.ma20 ?? null;
+
+    // Net P&L estimate including TW fee + tax
+    const buyTotal = p.buyPrice * p.shares * 1.001425;
+    const sellNet = cur * p.shares * (1 - 0.001425 - 0.003);
+    const netPnl = Math.round(sellNet - buyTotal);
+    const pnlPct = p.buyPrice > 0 ? (((cur - p.buyPrice) / p.buyPrice) * 100) : 0;
+    const pnlCls = netPnl > 0 ? 'up' : netPnl < 0 ? 'down' : 'flat';
+    const pnlSign = netPnl > 0 ? '+' : '';
+
+    let boxCls = 'alert-hold';
+    let statusBadge = '✅ 安全續抱中（還不用賣）';
+    let actionMsg = `現價 ${fmtNum(cur)} 元穩站在防守價（${fmtNum(p.stopPrice)} 元）上方，安心抱著！`;
+
+    if (p.stopPrice > 0 && cur <= p.stopPrice) {
+      boxCls = 'alert-sell';
+      statusBadge = '🚨 賣出警報：跌破保命價，該賣出了！';
+      actionMsg = `現價 ${fmtNum(cur)} 元已跌破你設的認賠賣出價 ${fmtNum(p.stopPrice)} 元！請照紀律賣出下車，保護本金。`;
+      sellAlertCount++;
+    } else if (ma20 !== null && cur < ma20) {
+      boxCls = 'alert-warn';
+      statusBadge = '⚠️ 警戒：跌到藍色月線下面囉！';
+      actionMsg = `現價 ${fmtNum(cur)} 元跌破藍線（${fmtNum(ma20)} 元）開始轉弱；一旦跌破 ${fmtNum(p.stopPrice)} 元務必賣出！`;
+      sellAlertCount++;
+    } else if (p.targetPrice > 0 && cur >= p.targetPrice) {
+      boxCls = 'alert-profit';
+      statusBadge = '🎉 恭喜達標：已到賺錢賣出價！';
+      actionMsg = `現價 ${fmtNum(cur)} 元已達收割目標價 ${fmtNum(p.targetPrice)} 元！可賣出收割放口袋，或把防守價提高到 ${fmtNum(ma20 || p.buyPrice)} 元繼續賺。`;
+      profitAlertCount++;
+    }
+
+    const modeTag = p.isSim
+      ? `<span style="font-size:0.7rem; background:#334155; color:#cbd5e1; padding:1px 6px; border-radius:4px;">模擬練習</span>`
+      : `<span style="font-size:0.7rem; background:rgba(59,130,246,0.25); color:#93c5fd; padding:1px 6px; border-radius:4px;">真實持股</span>`;
+
+    return `
+      <div class="pos-card ${boxCls}" data-pos-code="${p.code}">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+          <div style="font-weight:800; font-size:0.96rem; display:flex; align-items:center; gap:6px;">
+            <span>${p.code} ${s?.name || p.name}</span>
+            ${modeTag}
+          </div>
+          <button class="btn-close-pos btn" data-remove-code="${p.code}" style="padding:2px 8px; font-size:0.74rem;" title="移除這筆提醒">💰 已賣出移除</button>
+        </div>
+        <div style="font-weight:800; font-size:0.88rem; margin-top:6px; color:#f8fafc;">
+          ${statusBadge}
+        </div>
+        <div style="display:flex; justify-content:space-between; font-size:0.82rem; margin-top:5px; color:#cbd5e1; font-variant-numeric:tabular-nums;">
+          <span>買價 <b>${fmtNum(p.buyPrice)}</b> → 現價 <b>${fmtNum(cur)}</b> (${fmtInt(p.shares)}股)</span>
+          <span class="${pnlCls}" style="font-weight:800;">預估損益 ${pnlSign}${fmtInt(netPnl)} 元 (${pnlPct >= 0 ? '+' : ''}${pnlPct.toFixed(1)}%)</span>
+        </div>
+        <div style="font-size:0.77rem; color:#e2e8f0; margin-top:5px; line-height:1.45;">
+          ${actionMsg}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  let sumParts = [`追蹤中 ${positions.length} 檔`];
+  if (sellAlertCount > 0) sumParts.push(`🚨 ${sellAlertCount} 檔出現賣出警示！`);
+  if (profitAlertCount > 0) sumParts.push(`🎉 ${profitAlertCount} 檔達標賺錢價！`);
+  summaryEl.textContent = `（${sumParts.join(' ｜ ')}）`;
+
+  container.innerHTML = `<div class="butler-grid">${cardsHtml}</div>`;
+
+  container.querySelectorAll('.pos-card').forEach(card => {
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('.btn-close-pos')) return;
+      const code = card.getAttribute('data-pos-code');
+      if (code) selectStockByCode(code);
+    });
+  });
+
+  container.querySelectorAll('.btn-close-pos').forEach(btn => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const code = btn.getAttribute('data-remove-code');
+      await removePosition(code);
+    });
+  });
+}
+
+function getFilteredStocks() {
+  const tab = state.activeTab;
+  const checkFund = state.onlyFundPass && tab !== 'watchlist';
+  const heldCodes = new Set((state.positions || []).map(p => p.code));
+
+  let list = state.stocks.filter(s => {
+    if (!s.kline) return false;
+    if (checkFund && !s.fundamentalPass && !/^00/.test(s.code)) return false;
+
+    const sig = s.kline.signalType;
+    if (tab === 'sop_buy') {
+      return (s.trustStreak >= 2 || s.foreignStreak >= 2) && (sig === 'buy_a' || sig === 'buy_b');
+    }
+    if (tab === 'trust') {
+      return s.trustStreak >= 2;
+    }
+    if (tab === 'wait_pullback') {
+      return sig === 'overheated';
+    }
+    if (tab === 'watchlist') {
+      return state.watchlist.includes(s.code) || heldCodes.has(s.code);
+    }
+    return true; // 'all'
+  });
+
+  if (tab === 'trust') {
+    list.sort((a, b) => (b.trustStreak - a.trustStreak) || (b.trust5dLots - a.trust5dLots));
+  }
+  return list;
+}
+
+function renderList() {
+  const container = el('stock-list');
+  const list = getFilteredStocks();
+  const heldCodes = new Set((state.positions || []).map(p => p.code));
+  el('list-count').textContent = `共 ${list.length} 檔`;
+
+  if (list.length === 0) {
+    let hint = '目前沒有符合此條件的股票。';
+    if (state.activeTab === 'sop_buy') {
+      hint = '今天剛好沒有「三關全過、剛站上買點」的綠燈股（這就是選股器在保護你：沒好買點就忍住不亂買！）。<br><br>👉 你可以先點上方 <b>「🔥 大戶正在買」</b> 看看其他股票的紅綠燈與買賣箭頭！';
+    } else if (state.activeTab === 'watchlist') {
+      hint = '你還沒有收藏自選股或登記持股喔！點選任一檔股票按「➕ 登記買進 / 模擬練習」或「☆ 收藏自選」就會出現在這裡。';
+    }
+    container.innerHTML = `<div style="padding:22px 14px; text-align:center; color:var(--muted); font-size:0.86rem; line-height:1.6;">${hint}</div>`;
+    return;
+  }
+
+  container.innerHTML = list.map(s => {
+    const k = s.kline;
+    const tl = getTrafficLight(s);
+    const isUp = k.change > 0;
+    const isDown = k.change < 0;
+    const colorCls = isUp ? 'up' : isDown ? 'down' : 'flat';
+    const sign = isUp ? '▲ +' : isDown ? '▼ ' : '';
+    const isSelected = state.selectedCode === s.code;
+    const isStarred = state.watchlist.includes(s.code);
+    const isHeld = heldCodes.has(s.code);
+
+    const tlBadgeCls = tl.color === 'green'
+      ? 'sig-below' // green bg in TW CSS or custom inline
+      : tl.color === 'red'
+        ? 'sig-buy_a'
+        : 'sig-overheated';
+
+    const tlStyle = tl.color === 'green'
+      ? 'background:rgba(34,197,94,0.2); color:#86efac; border:1px solid rgba(34,197,94,0.5);'
+      : tl.color === 'red'
+        ? 'background:rgba(239,68,68,0.2); color:#fca5a5; border:1px solid rgba(239,68,68,0.5);'
+        : 'background:rgba(245,158,11,0.18); color:#fde047; border:1px solid rgba(245,158,11,0.4);';
+
+    const instBadges = [];
+    if (isHeld) instBadges.push(`<span class="badge" style="background:#2563eb; color:#fff;">🔔 盯盤管家中</span>`);
+    if (s.trustStreak >= 2) instBadges.push(`<span class="badge badge-inst">投信連買${s.trustStreak}天</span>`);
+    else if (s.foreignStreak >= 2) instBadges.push(`<span class="badge badge-inst">外資連買${s.foreignStreak}天</span>`);
+
+    return `
+      <div class="stock-card ${isSelected ? 'selected' : ''}" data-code="${s.code}">
+        <div class="sc-top">
+          <div class="sc-title">
+            <span>${isStarred ? '⭐ ' : ''}${s.code} ${s.name}</span>
+            <span class="market-tag">${marketName(s.market)}</span>
+          </div>
+          <div class="sc-price ${colorCls}">
+            ${fmtNum(k.close)} <span style="font-size:0.8rem;">(${sign}${k.changePct.toFixed(2)}%)</span>
+          </div>
+        </div>
+        <div class="badges">
+          <span class="badge ${tlBadgeCls}" style="${tlStyle}">${tl.badge}</span>
+          ${instBadges.join('')}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.stock-card').forEach(card => {
+    card.addEventListener('click', () => {
+      const code = card.getAttribute('data-code');
+      const found = state.stocks.find(x => x.code === code);
+      if (found) selectStock(found);
+    });
+  });
+}
+
+async function selectStockByCode(code) {
+  const existing = state.stocks.find(s => s.code === code);
+  if (existing && existing.kline) {
+    selectStock(existing);
+    return;
+  }
+  el('d-title').textContent = `載入 ${code} 資料中...`;
+  try {
+    const res = await fetch(`/api/stock/${encodeURIComponent(code)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || '查詢失敗');
+    const idx = state.stocks.findIndex(s => s.code === data.stock.code);
+    if (idx >= 0) state.stocks[idx] = data.stock;
+    else state.stocks.unshift(data.stock);
+    selectStock(data.stock);
+  } catch (err) {
+    alert(`查詢失敗：${err.message}`);
+  }
+}
+
+function selectStock(s) {
+  state.selectedCode = s.code;
+  state.selectedStock = s;
+  el('sim-drawer').classList.remove('open');
+  renderList();
+
+  const k = s.kline;
+  const isUp = k.change > 0;
+  const isDown = k.change < 0;
+  const cls = isUp ? 'up' : isDown ? 'down' : 'flat';
+  const sign = isUp ? '▲ +' : isDown ? '▼ ' : '';
+
+  el('d-title').textContent = `${s.code} ${s.name}`;
+  el('d-market').textContent = `${marketName(s.market)} · ${s.industry || '一般股票'}`;
+  el('d-sub').textContent = `最新收盤日：${k.lastDate} ｜ 今日人氣(成交量)：${fmtInt(k.volumeLots)} 張 ｜ 1 張(${fmtInt(1000)}股)約需 ${fmtInt(k.close * 1000)} 元（零股100股約 ${fmtInt(k.close * 100)} 元）`;
+
+  const priceEl = el('d-price');
+  priceEl.textContent = `${fmtNum(k.close)} 元`;
+  priceEl.className = `sh-price-big ${cls}`;
+
+  const chgEl = el('d-change');
+  chgEl.textContent = `${sign}${fmtNum(k.change)} 元 (${isUp ? '+' : ''}${k.changePct.toFixed(2)}%)`;
+  chgEl.className = cls;
+
+  updateStarButton();
+
+  // Sync Step 5 Calculator defaults first so we know suggested safe shares
+  el('c-entry').value = k.close;
+  el('c-stop').value = k.suggestedStopLoss;
+  recalcRisk();
+
+  // Render Giant Foolproof Traffic Light Box
+  const tl = getTrafficLight(s);
+  const tBox = el('traffic-box');
+  tBox.className = `traffic-box tl-${tl.color}`;
+  el('tl-headline').textContent = tl.headline;
+  el('tl-reason').textContent = tl.reason;
+
+  el('tl-p1-label').textContent = tl.p1Label || '📥 哪裡買？';
+  el('tl-p1-val').textContent = tl.p1Val || '--';
+  el('tl-p1-sub').textContent = tl.p1Sub || '';
+
+  el('tl-p2-label').textContent = tl.p2Label || '🛑 哪裡認賠賣？';
+  el('tl-p2-val').textContent = tl.p2Val || '--';
+  el('tl-p2-sub').textContent = tl.p2Sub || '';
+
+  el('tl-p3-label').textContent = tl.p3Label || '🎯 哪裡賺錢賣？';
+  el('tl-p3-val').textContent = tl.p3Val || '--';
+  el('tl-p3-sub').textContent = tl.p3Sub || '';
+
+  // Update Butler button state for this stock
+  const held = (state.positions || []).find(p => p.code === s.code);
+  const btnOpenSim = el('btn-open-sim');
+  const btnRemovePos = el('btn-remove-pos');
+  if (held) {
+    btnOpenSim.textContent = `✏️ 已在提醒管家中（買價 ${fmtNum(held.buyPrice)} 元）— 點此修改`;
+    btnRemovePos.style.display = 'inline-block';
+  } else {
+    btnOpenSim.textContent = '➕ 登記買進 / 模擬練習（自動幫我盯賣點）';
+    btnRemovePos.style.display = 'none';
+  }
+
+  // Gate 1: Institutional (Plain Chinese)
+  const g1Pass = s.trustStreak >= 2 || s.foreignStreak >= 2 || (s.trustTodayLots > 0 && s.foreignTodayLots > 0);
+  el('g1-icon').textContent = g1Pass ? '✅ 大戶在買' : '⚪ 大戶觀望';
+  const tStr = s.trustStreak >= 2 ? `投信連買 ${s.trustStreak} 天` : `投信今天 ${s.trustTodayLots >= 0 ? '+' : ''}${fmtInt(s.trustTodayLots)} 張`;
+  const fStr = s.foreignStreak >= 2 ? `外資連買 ${s.foreignStreak} 天` : `外資今天 ${s.foreignTodayLots >= 0 ? '+' : ''}${fmtInt(s.foreignTodayLots)} 張`;
+  el('g1-main').textContent = `${tStr} ｜ ${fStr}`;
+  el('g1-sub').textContent = `近5天加總：投信 ${s.trust5dLots >= 0 ? '+' : ''}${fmtInt(s.trust5dLots)} 張、外資 ${s.foreign5dLots >= 0 ? '+' : ''}${fmtInt(s.foreign5dLots)} 張`;
+
+  // Gate 2: Fundamentals (Plain Chinese)
+  const isETF = /^00/.test(s.code);
+  if (isETF) {
+    el('g2-icon').textContent = '📦 一籃子ETF';
+    el('g2-main').textContent = 'ETF 分散投資多家公司，沒有單一公司倒閉地雷';
+    el('g2-sub').textContent = `每年配息殖利率參考：${s.dividendYield ? s.dividendYield + '%' : '--'}`;
+  } else {
+    el('g2-icon').textContent = s.fundamentalPass ? '✅ 有賺錢過關' : '⚠️ 營收或獲利偏弱';
+    const yoyStr = s.revYoY !== null ? `${s.revYoY > 0 ? '成長 +' : '衰退 '}${s.revYoY.toFixed(1)}%` : '無資料';
+    const epsStr = s.eps !== null ? (s.eps > 0 ? `有賺錢 (EPS ${s.eps}元)` : `虧損 (EPS ${s.eps}元)`) : '無資料';
+    el('g2-main').textContent = `生意比去年：${yoyStr}`;
+    const peStr = s.pe !== null ? `${s.pe} 倍${s.pe > 50 ? ' (偏貴)' : ''}` : '無本益比';
+    el('g2-sub').textContent = `${epsStr} ｜ 本益比：${peStr}`;
+  }
+
+  // Gate 3: 20MA Signal (Plain Chinese)
+  el('g3-icon').textContent = k.ma20 ? `藍色月線 ${fmtNum(k.ma20)} 元` : '--';
+  el('g3-main').textContent = k.signalLabel;
+  el('g3-sub').textContent = k.bias20 !== null
+    ? `現在股價離藍色月線：${k.bias20 > 0 ? '高了 +' : '低了 '}${k.bias20}%`
+    : '尚無月線資料';
+
+  el('d-advice').innerHTML = `<strong>🧭 詳細看盤解讀：</strong>${k.signalAdvice}`;
+
+  // Populate 6-day institutional table
+  const tbody = el('inst-tbody');
+  if (Array.isArray(s.instDaily) && s.instDaily.length > 0) {
+    tbody.innerHTML = [...s.instDaily].reverse().map(d => {
+      const tCls = d.trustLots > 0 ? 'up' : d.trustLots < 0 ? 'down' : 'flat';
+      const fCls = d.foreignLots > 0 ? 'up' : d.foreignLots < 0 ? 'down' : 'flat';
+      let note = '大戶沒大動作';
+      if (d.trustLots > 0 && d.foreignLots > 0) note = '🔥 外資＋投信一起買！';
+      else if (d.trustLots > 0) note = '🏦 國內投信買進';
+      else if (d.foreignLots > 0) note = '🌍 外國大戶買進';
+      else if (d.trustLots < 0 && d.foreignLots < 0) note = '❄️ 外資＋投信一起賣出';
+      return `
+        <tr>
+          <td>${d.date}</td>
+          <td class="${tCls}">${d.trustLots > 0 ? '+' : ''}${fmtInt(d.trustLots)}</td>
+          <td class="${fCls}">${d.foreignLots > 0 ? '+' : ''}${fmtInt(d.foreignLots)}</td>
+          <td>${note}</td>
+        </tr>
+      `;
+    }).join('');
+  } else {
+    tbody.innerHTML = `<tr><td colspan="4" style="text-align:center; color:var(--muted);">暫無近期大戶買賣明細</td></tr>`;
+  }
+
+  renderKlineChart(s);
+}
+
+// Compute clear historical Buy ▲ / Sell ▼ markers along 20MA crossovers so beginners can SEE where to buy & sell!
+function computeChartSignals(bars, currentSignalType) {
+  const markers = [];
+  let firstValidIdx = bars.findIndex(b => b.ma20 !== null && b.ma20 !== undefined);
+  if (firstValidIdx < 0) return markers;
+
+  let inSwing = bars[firstValidIdx].close >= bars[firstValidIdx].ma20;
+  let lastActionIdx = -5;
+
+  for (let i = Math.max(1, firstValidIdx); i < bars.length; i++) {
+    const b = bars[i];
+    const prev = bars[i - 1];
+    if (b.ma20 === null || prev.ma20 === null) continue;
+
+    // Crossover UP above blue 20MA -> BUY marker
+    if (!inSwing && b.close > b.ma20 && prev.close <= prev.ma20) {
+      inSwing = true;
+      if (i - lastActionIdx >= 2) {
+        markers.push({
+          idx: i,
+          type: 'buy',
+          text: i === bars.length - 1 ? '★今買▲' : '買▲'
+        });
+        lastActionIdx = i;
+      }
+    }
+    // Breakdown DOWN below blue 20MA -> SELL marker (0.4% buffer or consecutive close below to avoid tiny 0.05% noise)
+    else if (inSwing && b.close < b.ma20 * 0.996 && prev.close >= prev.ma20 * 0.996) {
+      inSwing = false;
+      if (i - lastActionIdx >= 2) {
+        markers.push({
+          idx: i,
+          type: 'sell',
+          text: i === bars.length - 1 ? '★今賣▼' : '賣▼'
+        });
+        lastActionIdx = i;
+      }
+    }
+  }
+
+  // If today is Buy Point B (pullback bounce near 20MA) and wasn't just marked on the last 2 bars, highlight today's buy point!
+  const lastIdx = bars.length - 1;
+  const hasRecentBuy = markers.some(m => m.type === 'buy' && lastIdx - m.idx <= 2);
+  if ((currentSignalType === 'buy_a' || currentSignalType === 'buy_b') && !hasRecentBuy) {
+    markers.push({
+      idx: lastIdx,
+      type: 'buy',
+      text: '★今買點'
+    });
+  }
+
+  return markers;
+}
+
+function renderKlineChart(s) {
+  const svg = el('kline-svg');
+  const bars = s.kline?.bars || [];
+  if (bars.length === 0) {
+    svg.innerHTML = '';
+    return;
+  }
+
+  const held = (state.positions || []).find(p => p.code === s.code);
+  const tl = getTrafficLight(s);
+  const showExtra = state.showExtraMA;
+  let minP = Infinity, maxP = -Infinity, maxV = 1;
+
+  bars.forEach(b => {
+    minP = Math.min(minP, b.low);
+    maxP = Math.max(maxP, b.high);
+    if (b.ma20 !== null) { minP = Math.min(minP, b.ma20); maxP = Math.max(maxP, b.ma20); }
+    if (showExtra && b.ma5 !== null) { minP = Math.min(minP, b.ma5); maxP = Math.max(maxP, b.ma5); }
+    if (showExtra && b.ma60 !== null) { minP = Math.min(minP, b.ma60); maxP = Math.max(maxP, b.ma60); }
+    maxV = Math.max(maxV, b.volumeLots);
+  });
+
+  // Include stop/target lines in Y-axis range so beginners can visually see them on the chart!
+  const stopLineVal = held?.stopPrice > 0 ? held.stopPrice : (s.kline.close >= (s.kline.ma20 || 0) ? s.kline.suggestedStopLoss : null);
+  const targetLineVal = held?.targetPrice > 0 ? held.targetPrice : ((s.kline.signalType === 'buy_a' || s.kline.signalType === 'buy_b') ? tl.targetPrice : null);
+  const buyCostVal = held?.buyPrice > 0 ? held.buyPrice : null;
+
+  if (stopLineVal) minP = Math.min(minP, stopLineVal * 0.992);
+  if (targetLineVal) maxP = Math.max(maxP, targetLineVal * 1.008);
+  if (buyCostVal) {
+    minP = Math.min(minP, buyCostVal * 0.995);
+    maxP = Math.max(maxP, buyCostVal * 1.005);
+  }
+
+  const pad = (maxP - minP) * 0.13 || 1;
+  minP -= pad;
+  maxP += pad;
+
+  const xLeft = 56, xRight = 762;
+  const yTop = 22, yBot = 224;
+  const vTop = 248, vBot = 298;
+  const stepX = (xRight - xLeft) / bars.length;
+  const cx = (i) => xLeft + stepX * i + stepX / 2;
+  const py = (p) => yTop + ((maxP - p) / (maxP - minP)) * (yBot - yTop);
+  const vy = (v) => vBot - (v / maxV) * (vBot - vTop);
+
+  let gridHtml = '';
+  for (let i = 0; i <= 4; i++) {
+    const val = minP + ((maxP - minP) * i) / 4;
+    const y = py(val);
+    gridHtml += `
+      <line x1="${xLeft}" y1="${y}" x2="${xRight}" y2="${y}" stroke="#1e293b" stroke-width="1" />
+      <text x="${xLeft - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#94a3b8">${val.toFixed(val >= 100 ? 0 : 1)}</text>
+    `;
+  }
+
+  let candlesHtml = '', volsHtml = '', datesHtml = '', hitsHtml = '';
+  const w = Math.max(stepX * 0.62, 4);
+
+  bars.forEach((b, i) => {
+    const x = cx(i);
+    const isRed = b.close >= b.open;
+    const col = isRed ? '#ef4444' : '#22c55e';
+    const bTop = py(Math.max(b.open, b.close));
+    const bBot = py(Math.min(b.open, b.close));
+    const bH = Math.max(bBot - bTop, 2);
+
+    candlesHtml += `
+      <line x1="${x}" y1="${py(b.high)}" x2="${x}" y2="${py(b.low)}" stroke="${col}" stroke-width="1.4" />
+      <rect x="${x - w / 2}" y="${bTop}" width="${w}" height="${bH}" rx="1" fill="${col}" />
+    `;
+
+    volsHtml += `
+      <rect x="${x - w / 2}" y="${vy(b.volumeLots)}" width="${w}" height="${Math.max(vBot - vy(b.volumeLots), 1)}" fill="${col}" fill-opacity="0.7" />
+    `;
+
+    if (i % 8 === 0 || i === bars.length - 1) {
+      datesHtml += `<text x="${x}" y="316" text-anchor="middle" font-size="11" fill="#94a3b8">${b.date.slice(5)}</text>`;
+    }
+
+    hitsHtml += `<rect class="bar-hit" data-idx="${i}" x="${x - stepX / 2}" y="${yTop}" width="${stepX}" height="${vBot - yTop}" fill="transparent" style="cursor:crosshair;" />`;
+  });
+
+  const buildMALine = (key, color, width) => {
+    const pts = [];
+    bars.forEach((b, i) => {
+      if (b[key] !== null && b[key] !== undefined) {
+        pts.push(`${cx(i).toFixed(1)},${py(b[key]).toFixed(1)}`);
+      }
+    });
+    if (pts.length < 2) return '';
+    return `<polyline fill="none" stroke="${color}" stroke-width="${width}" stroke-linejoin="round" stroke-linecap="round" points="${pts.join(' ')}" />`;
+  };
+
+  // Reference lines (Stop Loss, Target Profit, User Buy Cost)
+  let refLinesHtml = '';
+  if (stopLineVal) {
+    const sy = py(stopLineVal);
+    const label = held ? `🛑 我的認賠賣出線 ${fmtNum(stopLineVal)}` : `🛑 跌破認賠賣出線 ${fmtNum(stopLineVal)}`;
+    refLinesHtml += `
+      <line x1="${xLeft}" y1="${sy}" x2="${xRight}" y2="${sy}" stroke="#22c55e" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.85" />
+      <text x="${xLeft + 6}" y="${Math.min(sy + 13, yBot - 3)}" font-size="11" font-weight="700" fill="#86efac">${label}</text>
+    `;
+  }
+  if (targetLineVal) {
+    const ty = py(targetLineVal);
+    const label = held ? `🎯 我的賺錢收割線 ${fmtNum(targetLineVal)}` : `🎯 參考賺錢收割線 ${fmtNum(targetLineVal)}`;
+    refLinesHtml += `
+      <line x1="${xLeft}" y1="${ty}" x2="${xRight}" y2="${ty}" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.88" />
+      <text x="${xLeft + 6}" y="${Math.max(ty - 5, yTop + 11)}" font-size="11" font-weight="700" fill="#fde047">${label}</text>
+    `;
+  }
+  if (buyCostVal) {
+    const by = py(buyCostVal);
+    refLinesHtml += `
+      <line x1="${xLeft}" y1="${by}" x2="${xRight}" y2="${by}" stroke="#60a5fa" stroke-width="1.2" stroke-dasharray="2 3" opacity="0.85" />
+      <text x="${xRight - 6}" y="${by - 4}" text-anchor="end" font-size="11" font-weight="700" fill="#93c5fd">📥 我的買價 ${fmtNum(buyCostVal)}</text>
+    `;
+  }
+
+  // Render Buy ▲ and Sell ▼ Pill Badges directly on candlesticks!
+  const markers = computeChartSignals(bars, s.kline.signalType);
+  let markersHtml = '';
+  markers.forEach(m => {
+    const b = bars[m.idx];
+    const x = Math.min(Math.max(cx(m.idx), xLeft + 24), xRight - 24);
+    const bw = m.text.length >= 4 ? 48 : 34;
+
+    if (m.type === 'buy') {
+      const tipY = py(b.low) + 4;
+      const boxY = Math.min(tipY + 5, yBot - 17);
+      markersHtml += `
+        <g pointer-events="none">
+          <polygon points="${cx(m.idx)},${tipY - 2} ${cx(m.idx) - 4},${boxY} ${cx(m.idx) + 4},${boxY}" fill="#dc2626" />
+          <rect x="${x - bw / 2}" y="${boxY}" width="${bw}" height="17" rx="4" fill="#dc2626" stroke="#fca5a5" stroke-width="0.9" />
+          <text x="${x}" y="${boxY + 12}" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff">${m.text}</text>
+        </g>
+      `;
+    } else {
+      const tipY = py(b.high) - 4;
+      const boxY = Math.max(tipY - 22, yTop + 1);
+      markersHtml += `
+        <g pointer-events="none">
+          <polygon points="${cx(m.idx)},${tipY + 2} ${cx(m.idx) - 4},${boxY + 17} ${cx(m.idx) + 4},${boxY + 17}" fill="#15803d" />
+          <rect x="${x - bw / 2}" y="${boxY}" width="${bw}" height="17" rx="4" fill="#15803d" stroke="#86efac" stroke-width="0.9" />
+          <text x="${x}" y="${boxY + 12}" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff">${m.text}</text>
+        </g>
+      `;
+    }
+  });
+
+  svg.innerHTML = `
+    ${gridHtml}
+    ${refLinesHtml}
+    ${candlesHtml}
+    ${showExtra ? buildMALine('ma60', '#a855f7', 1.7) : ''}
+    ${buildMALine('ma20', '#3b82f6', 2.8)}
+    ${showExtra ? buildMALine('ma5', '#f59e0b', 1.6) : ''}
+    ${markersHtml}
+    <line x1="${xLeft}" y1="234" x2="${xRight}" y2="234" stroke="#334155" stroke-width="1" />
+    <text x="${xLeft - 8}" y="258" text-anchor="end" font-size="11" fill="#94a3b8">人氣(張)</text>
+    ${volsHtml}
+    <line x1="${xLeft}" y1="${vBot}" x2="${xRight}" y2="${vBot}" stroke="#334155" stroke-width="1" />
+    ${datesHtml}
+    <line id="crosshair-x" x1="0" y1="${yTop}" x2="0" y2="${vBot}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3" visibility="hidden" />
+    ${hitsHtml}
+  `;
+
+  const readout = el('hover-readout');
+  const cross = document.getElementById('crosshair-x');
+  const showBarInfo = (b) => {
+    const isRed = b.close >= b.open;
+    const cHex = isRed ? '#fca5a5' : '#86efac';
+    const aboveStr = b.ma20 ? (b.close >= b.ma20 ? '（站在藍線上✅）' : '（跌在藍線下❄️）') : '';
+    readout.innerHTML = `📅 <b>${b.date}</b> ｜ 收盤價 <span style="color:${cHex}"><b>${b.close} 元</b></span>（最高 ${b.high} / 最低 ${b.low}）｜ <span style="color:#60a5fa">藍色月線 <b>${b.ma20 ?? '--'} 元</b> ${aboveStr}</span> ｜ 人氣 <b>${fmtInt(b.volumeLots)} 張</b>`;
+  };
+
+  showBarInfo(bars[bars.length - 1]);
+
+  svg.querySelectorAll('.bar-hit').forEach(rect => {
+    rect.addEventListener('mouseenter', () => {
+      const idx = Number(rect.getAttribute('data-idx'));
+      const x = cx(idx);
+      cross.setAttribute('x1', x);
+      cross.setAttribute('x2', x);
+      cross.setAttribute('visibility', 'visible');
+      showBarInfo(bars[idx]);
+    });
+  });
+
+  svg.addEventListener('mouseleave', () => {
+    cross.setAttribute('visibility', 'hidden');
+    showBarInfo(bars[bars.length - 1]);
+  });
+
+  // Mobile finger-slide inspection on K-line chart
+  const handleTouch = (e) => {
+    const touch = e.touches?.[0];
+    if (!touch) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const svgX = ((touch.clientX - rect.left) / rect.width) * 780;
+    const idx = Math.min(bars.length - 1, Math.max(0, Math.floor((svgX - xLeft) / stepX)));
+    const x = cx(idx);
+    cross.setAttribute('x1', x);
+    cross.setAttribute('x2', x);
+    cross.setAttribute('visibility', 'visible');
+    showBarInfo(bars[idx]);
+  };
+  svg.addEventListener('touchstart', handleTouch, { passive: true });
+  svg.addEventListener('touchmove', handleTouch, { passive: true });
+}
+
+// Step 5 Stop-Loss & Position Size Calculator
+function recalcRisk() {
+  const capital = Number(el('c-capital').value) || 0;
+  const riskPct = Number(el('c-risk-pct').value) || 0;
+  const entry = Number(el('c-entry').value) || 0;
+  const stop = Number(el('c-stop').value) || 0;
+
+  localStorage.setItem('tw_screener_capital', String(capital));
+  localStorage.setItem('tw_screener_risk_pct', String(riskPct));
+
+  if (capital <= 0 || entry <= 0) return;
+
+  if (stop >= entry || stop <= 0) {
+    el('r-shares').textContent = '先觀望不買';
+    el('r-lots-hint').textContent = '認賠價需低於買進價';
+    el('r-cost').textContent = '--';
+    el('r-max-loss').textContent = '--';
+    el('r-loss-pct').textContent = '';
+    el('r-target').textContent = '--';
+    return;
+  }
+
+  const buyCostPerShare = entry * 1.001425;
+  const netSellPerShare = stop * (1 - 0.001425 - 0.003);
+  const lossPerShare = buyCostPerShare - netSellPerShare;
+
+  const maxAllowedLoss = capital * (riskPct / 100);
+  const sharesByRisk = Math.floor(maxAllowedLoss / lossPerShare);
+  const sharesByCap = Math.floor(capital / buyCostPerShare);
+  const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
+  state.lastSuggestedShares = shares > 0 ? shares : 100;
+
+  const lots = Math.floor(shares / 1000);
+  const odd = shares % 1000;
+  let hint = '用券商APP選「盤中零股」買進';
+  if (lots > 0 && odd > 0) hint = `約 ${lots} 張 ＋ ${odd} 股零股`;
+  else if (lots > 0) hint = `整張買進 ${lots} 張`;
+  if (shares === sharesByCap && sharesByCap < sharesByRisk) {
+    hint += '（已達你的總本金上限）';
+  }
+
+  const settlementCash = Math.ceil(shares * buyCostPerShare);
+  const actualMaxLoss = Math.round(shares * lossPerShare);
+  const dropPct = (((entry - stop) / entry) * 100).toFixed(1);
+  const target2R = +(entry + (entry - stop) * 2).toFixed(2);
+
+  el('r-shares').textContent = `${fmtInt(shares)} 股`;
+  el('r-lots-hint').textContent = hint;
+  el('r-cost').textContent = `${fmtInt(settlementCash)} 元`;
+  el('r-max-loss').textContent = `最多賠 ${fmtInt(actualMaxLoss)} 元`;
+  el('r-loss-pct').textContent = `跌 ${dropPct}% 時賣出（只佔你總本金 ${((actualMaxLoss / capital) * 100).toFixed(2)}%）`;
+  el('r-target').textContent = `${fmtNum(target2R)} 元`;
+}
+
+// Open / Save / Remove Position in Automatic Sell Alert Butler
+function openSimDrawer() {
+  const s = state.selectedStock;
+  if (!s || !s.kline) return;
+  const drawer = el('sim-drawer');
+  const held = (state.positions || []).find(p => p.code === s.code);
+  const tl = getTrafficLight(s);
+
+  if (held) {
+    el('sim-buy').value = held.buyPrice;
+    el('sim-shares').value = held.shares;
+    el('sim-stop').value = held.stopPrice;
+    el('sim-target').value = held.targetPrice;
+    el('sim-is-paper').checked = held.isSim !== false;
+  } else {
+    el('sim-buy').value = s.kline.close;
+    el('sim-shares').value = state.lastSuggestedShares || 100;
+    el('sim-stop').value = tl.stopPrice;
+    el('sim-target').value = tl.targetPrice;
+    el('sim-is-paper').checked = true;
+  }
+  drawer.classList.add('open');
+}
+
+async function saveSimPosition() {
+  const s = state.selectedStock;
+  if (!s) return;
+  const entry = {
+    code: s.code,
+    name: s.name,
+    buyPrice: Number(el('sim-buy').value) || s.kline.close,
+    shares: Math.max(1, Math.round(Number(el('sim-shares').value) || 100)),
+    stopPrice: Number(el('sim-stop').value) || s.kline.suggestedStopLoss,
+    targetPrice: Number(el('sim-target').value) || +(s.kline.close * 1.08).toFixed(2),
+    buyDate: new Date().toISOString().slice(0, 10),
+    isSim: el('sim-is-paper').checked
+  };
+  const nextList = [...state.positions];
+  const idx = nextList.findIndex(x => x.code === entry.code);
+  if (idx >= 0) nextList[idx] = entry;
+  else nextList.unshift(entry);
+
+  state.positions = nextList;
+  writeLocalJson(LS_POSITIONS, state.positions);
+  el('sim-drawer').classList.remove('open');
+  renderButler();
+  selectStock(s);
+
+  fetch('/api/positions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'upsert', position: entry })
+  }).catch(() => {});
+}
+
+async function removePosition(code) {
+  if (!code) return;
+  state.positions = state.positions.filter(x => x.code !== code);
+  writeLocalJson(LS_POSITIONS, state.positions);
+  renderButler();
+  if (state.selectedStock) selectStock(state.selectedStock);
+  else renderList();
+
+  fetch('/api/positions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'remove', code })
+  }).catch(() => {});
+}
+
+// Watchlist toggle
+function updateStarButton() {
+  const btn = el('btn-star');
+  if (!state.selectedCode) return;
+  const starred = state.watchlist.includes(state.selectedCode);
+  btn.textContent = starred ? '⭐ 已收藏' : '☆ 收藏自選';
+  btn.className = starred ? 'btn btn-primary' : 'btn';
+}
+
+async function toggleWatchlist() {
+  if (!state.selectedCode) return;
+  const code = state.selectedCode;
+  if (state.watchlist.includes(code)) {
+    state.watchlist = state.watchlist.filter(c => c !== code);
+  } else {
+    state.watchlist = [code, ...state.watchlist];
+  }
+  writeLocalJson(LS_WATCHLIST, state.watchlist);
+  updateStarButton();
+  renderList();
+
+  fetch('/api/watchlist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ watchlist: state.watchlist })
+  }).catch(() => {});
+}
+
+// Instant autocomplete search across all ~1,980 TWSE/TPEx stocks
+function setupSearch() {
+  const input = el('search-input');
+  const dropdown = el('search-dropdown');
+
+  input.addEventListener('input', () => {
+    const q = input.value.trim().toUpperCase();
+    if (!q) {
+      dropdown.style.display = 'none';
+      return;
+    }
+    const matches = state.searchIndex
+      .filter(item => item.code.includes(q) || item.name.toUpperCase().includes(q))
+      .slice(0, 12);
+
+    if (matches.length === 0) {
+      dropdown.innerHTML = `<div class="search-item" style="color:var(--muted);">找不到符合「${q}」的台股代號或名稱</div>`;
+      dropdown.style.display = 'block';
+      return;
+    }
+
+    dropdown.innerHTML = matches.map(m => `
+      <div class="search-item" data-code="${m.code}">
+        <span><b>${m.code}</b> ${m.name}</span>
+        <span style="font-size:0.76rem; color:var(--muted);">${marketName(m.market)} · ${m.industry}</span>
+      </div>
+    `).join('');
+    dropdown.style.display = 'block';
+
+    dropdown.querySelectorAll('.search-item[data-code]').forEach(row => {
+      row.addEventListener('click', () => {
+        const code = row.getAttribute('data-code');
+        dropdown.style.display = 'none';
+        input.value = '';
+        selectStockByCode(code);
+      });
+    });
+  });
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const q = input.value.trim().toUpperCase();
+      if (!q) return;
+      const exact = state.searchIndex.find(m => m.code === q || m.name.toUpperCase() === q)
+        || state.searchIndex.find(m => m.code.includes(q) || m.name.toUpperCase().includes(q));
+      if (exact) {
+        dropdown.style.display = 'none';
+        input.value = '';
+        selectStockByCode(exact.code);
+      }
+    }
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.search-wrap')) {
+      dropdown.style.display = 'none';
+    }
+  });
+}
+
+// Wire up events
+function init() {
+  const savedCap = localStorage.getItem('tw_screener_capital');
+  const savedRisk = localStorage.getItem('tw_screener_risk_pct');
+  if (savedCap) el('c-capital').value = savedCap;
+  if (savedRisk) el('c-risk-pct').value = savedRisk;
+
+  document.querySelectorAll('.tab-pill').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.tab-pill').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.activeTab = btn.getAttribute('data-tab');
+      renderList();
+    });
+  });
+
+  el('chk-fund').addEventListener('change', (e) => {
+    state.onlyFundPass = e.target.checked;
+    renderList();
+  });
+
+  el('chk-extra-ma').addEventListener('change', (e) => {
+    state.showExtraMA = e.target.checked;
+    if (state.selectedStock) renderKlineChart(state.selectedStock);
+  });
+
+  el('btn-star').addEventListener('click', toggleWatchlist);
+  el('btn-refresh').addEventListener('click', () => loadScreener(true));
+
+  el('btn-open-sim').addEventListener('click', () => {
+    const drawer = el('sim-drawer');
+    if (drawer.classList.contains('open')) drawer.classList.remove('open');
+    else openSimDrawer();
+  });
+  el('btn-cancel-sim').addEventListener('click', () => el('sim-drawer').classList.remove('open'));
+  el('btn-save-sim').addEventListener('click', saveSimPosition);
+  el('btn-remove-pos').addEventListener('click', () => {
+    if (state.selectedCode) removePosition(state.selectedCode);
+  });
+
+  ['c-capital', 'c-risk-pct', 'c-entry', 'c-stop'].forEach(id => {
+    el(id).addEventListener('input', recalcRisk);
+  });
+
+  setupSearch();
+  loadScreener(false);
+}
+
+init();
