@@ -10,6 +10,13 @@ import {
   getPositions,
   savePositions
 } from './dataEngine.mjs';
+import {
+  getLineStatus,
+  verifyLineSignature,
+  sendLinePush,
+  buildDailyReportText,
+  handleLineWebhookEvents
+} from './lineBot.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
@@ -149,9 +156,55 @@ const server = http.createServer(async (req, res) => {
         } else if (body.action === 'remove' && body.code) {
           const code = String(body.code).trim().toUpperCase();
           list = await savePositions(list.filter(x => x.code !== code));
+        } else if (body.action === 'sync' && Array.isArray(body.positions)) {
+          list = await savePositions(body.positions);
         }
         return sendJson(res, 200, { positions: list });
       }
+    }
+
+    // LINE Messaging API status, test push, daily scheduled push, & chat webhook
+    if (pathname === '/api/line/status' && req.method === 'GET') {
+      const status = await getLineStatus();
+      return sendJson(res, 200, status);
+    }
+
+    if (pathname === '/api/line/test-push' && req.method === 'POST') {
+      const raw = await readBody(req);
+      const body = JSON.parse(raw || '{}');
+      let positions = null;
+      if (Array.isArray(body.positions)) {
+        positions = await savePositions(body.positions);
+      }
+      const universe = await buildScreenerData(false);
+      const text = await buildDailyReportText(universe, positions);
+      await sendLinePush(text);
+      return sendJson(res, 200, { ok: true, message: '已成功發送到你的 LINE！' });
+    }
+
+    if (pathname === '/api/line/daily-push' && (req.method === 'POST' || req.method === 'GET')) {
+      const status = await getLineStatus();
+      if (!status.ready) {
+        return sendJson(res, 200, { ok: false, skipped: true, reason: 'LINE 尚未綁定完成' });
+      }
+      const universe = await buildScreenerData(true);
+      const text = await buildDailyReportText(universe);
+      await sendLinePush(text);
+      return sendJson(res, 200, { ok: true, pushedDate: universe.latestInstDate });
+    }
+
+    if (pathname === '/api/line/webhook' && req.method === 'POST') {
+      const raw = await readBody(req);
+      const sig = req.headers['x-line-signature'];
+      if (!verifyLineSignature(raw, sig)) {
+        return sendJson(res, 401, { error: 'Invalid LINE signature' });
+      }
+      const payload = JSON.parse(raw || '{}');
+      // Reply asynchronously so LINE webhook receives 200 immediately within timeout
+      handleLineWebhookEvents(payload.events || []).catch(err => {
+        console.error('[LINE Webhook Error]', err.message);
+      });
+      return sendJson(res, 200, { ok: true });
     }
 
     // Serve static files from public/

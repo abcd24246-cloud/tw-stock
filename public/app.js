@@ -194,6 +194,15 @@ async function loadScreener(refresh = false) {
     writeLocalJson(LS_POSITIONS, state.positions);
     state.searchIndex = data.searchIndex || [];
 
+    // Re-sync local positions to server so LINE bot also sees latest holdings
+    if (state.positions.length > 0) {
+      fetch('/api/positions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'sync', positions: state.positions })
+      }).catch(() => {});
+    }
+
     statusEl.textContent = `已自動巡邏 ${fmtInt(data.totalScanned)} 檔台股 ｜ 大戶最新資料日：${data.latestInstDate} ｜ 精選追蹤：${state.stocks.length} 檔`;
 
     renderButler();
@@ -1121,6 +1130,29 @@ function init() {
 
   el('btn-star').addEventListener('click', toggleWatchlist);
   el('btn-refresh').addEventListener('click', () => loadScreener(true));
+
+  el('btn-line-push').addEventListener('click', async () => {
+    const btn = el('btn-line-push');
+    const origText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '⏳ 傳送至 LINE 中...';
+    try {
+      const res = await fetch('/api/line/test-push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ positions: state.positions })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '傳送失敗');
+      btn.textContent = '✅ 已傳送到 LINE！';
+      setTimeout(() => { btn.textContent = origText; }, 3000);
+    } catch (err) {
+      alert(`📲 LINE 傳送提示：\n${err.message}`);
+      btn.textContent = origText;
+    } finally {
+      btn.disabled = false;
+    }
+  });
 
   el('btn-open-sim').addEventListener('click', () => {
     const drawer = el('sim-drawer');
