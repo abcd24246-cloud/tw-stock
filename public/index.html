@@ -2,7 +2,7 @@
 <html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0f172a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -185,15 +185,21 @@
       </div>
 
       <!-- Card 2: K-Line with Automatic Buy/Sell Arrows -->
-      <div class="card">
+      <div id="chart-card" class="card">
         <div class="chart-toolbar">
           <div>
-            <strong style="font-size:0.96rem;">📈 買賣點圖表（已自動標出 <span style="color:#fca5a5;">【買▲】</span> 與 <span style="color:#86efac;">【賣▼】</span>）</strong>
+            <strong style="font-size:1.02rem;">📈 買賣點大圖表（自動標示 <span style="color:#fca5a5;">【買▲】</span> 與 <span style="color:#86efac;">【賣▼】</span>）</strong>
           </div>
-          <label style="font-size:0.8rem; color:var(--muted); cursor:pointer; display:flex; align-items:center; gap:5px;">
-            <input id="chk-extra-ma" type="checkbox" />
-            <span>進階顯示 <b style="color:#f59e0b;">5日線</b> / <b style="color:#a855f7;">60日線</b></span>
-          </label>
+          <div class="chart-controls">
+            <button data-zoom="20" class="zoom-pill">🔍 特大(20天)</button>
+            <button data-zoom="30" class="zoom-pill active">🔎 大圖(30天)</button>
+            <button data-zoom="45" class="zoom-pill">📅 全景(45天)</button>
+            <button id="btn-tall-chart" class="zoom-pill">⛶ 加高圖表</button>
+            <label style="font-size:0.8rem; color:var(--muted); cursor:pointer; display:flex; align-items:center; gap:4px; margin-left:4px;">
+              <input id="chk-extra-ma" type="checkbox" />
+              <span><b style="color:#f59e0b;">5日</b>/<b style="color:#a855f7;">60日線</b></span>
+            </label>
+          </div>
         </div>
 
         <div style="font-size:0.82rem; background:rgba(59,130,246,0.12); border-radius:7px; padding:7px 11px; margin-bottom:8px; color:#dbeafe;">
@@ -203,7 +209,7 @@
         <div id="hover-readout" class="hover-readout">滑鼠移到圖表上可看每一天的價格</div>
 
         <div class="svg-wrap">
-          <svg id="kline-svg" viewBox="0 0 780 325" style="width:100%; display:block; user-select:none; touch-action:pan-y;"></svg>
+          <svg id="kline-svg" viewBox="0 0 780 460" style="width:100%; display:block; user-select:none; touch-action:pan-y;"></svg>
         </div>
 
         <details style="margin-top:10px;">

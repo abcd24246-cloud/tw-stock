@@ -6,6 +6,8 @@ const state = {
   activeTab: 'sop_buy',
   onlyFundPass: true,
   showExtraMA: false,
+  chartZoomDays: window.innerWidth < 680 ? 20 : 30,
+  tallChart: false,
   selectedCode: null,
   selectedStock: null,
   lastSuggestedShares: 100
@@ -620,11 +622,27 @@ function computeChartSignals(bars, currentSignalType) {
 
 function renderKlineChart(s) {
   const svg = el('kline-svg');
-  const bars = s.kline?.bars || [];
-  if (bars.length === 0) {
+  const fullBars = s.kline?.bars || [];
+  if (fullBars.length === 0) {
     svg.innerHTML = '';
     return;
   }
+
+  // Compute historical buy/sell signals on full 45-day bars first so zooming never changes signals
+  const allMarkers = computeChartSignals(fullBars, s.kline.signalType);
+  const zoomN = Math.min(state.chartZoomDays || 30, fullBars.length);
+  const offset = fullBars.length - zoomN;
+  const bars = fullBars.slice(offset);
+  const markers = allMarkers
+    .filter(m => m.idx >= offset)
+    .map(m => ({ ...m, idx: m.idx - offset }));
+
+  const isMobile = window.innerWidth < 680;
+  const W = isMobile ? 460 : 780;
+  const H = isMobile
+    ? (state.tallChart ? 520 : 410)
+    : (state.tallChart ? 600 : 460);
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
 
   const held = (state.positions || []).find(p => p.code === s.code);
   const tl = getTrafficLight(s);
@@ -652,13 +670,21 @@ function renderKlineChart(s) {
     maxP = Math.max(maxP, buyCostVal * 1.005);
   }
 
-  const pad = (maxP - minP) * 0.13 || 1;
+  const pad = (maxP - minP) * 0.15 || 1;
   minP -= pad;
   maxP += pad;
 
-  const xLeft = 56, xRight = 762;
-  const yTop = 22, yBot = 224;
-  const vTop = 248, vBot = 298;
+  const xLeft = isMobile ? 48 : 62;
+  const xRight = W - 14;
+  const yTop = 24;
+  const yBot = H - 108;
+  const sepY = H - 94;
+  const vTop = H - 80;
+  const vBot = H - 26;
+  const dateY = H - 7;
+  const fontAxis = isMobile ? 12 : 12.5;
+  const fontRef = isMobile ? 12 : 12.5;
+
   const stepX = (xRight - xLeft) / bars.length;
   const cx = (i) => xLeft + stepX * i + stepX / 2;
   const py = (p) => yTop + ((maxP - p) / (maxP - minP)) * (yBot - yTop);
@@ -670,12 +696,13 @@ function renderKlineChart(s) {
     const y = py(val);
     gridHtml += `
       <line x1="${xLeft}" y1="${y}" x2="${xRight}" y2="${y}" stroke="#1e293b" stroke-width="1" />
-      <text x="${xLeft - 8}" y="${y + 4}" text-anchor="end" font-size="11" fill="#94a3b8">${val.toFixed(val >= 100 ? 0 : 1)}</text>
+      <text x="${xLeft - 6}" y="${y + 4}" text-anchor="end" font-size="${fontAxis}" font-weight="600" fill="#cbd5e1">${val.toFixed(val >= 100 ? 0 : 1)}</text>
     `;
   }
 
   let candlesHtml = '', volsHtml = '', datesHtml = '', hitsHtml = '';
-  const w = Math.max(stepX * 0.62, 4);
+  const w = Math.max(Math.min(stepX * 0.64, 22), 5);
+  const dateStep = Math.max(3, Math.round(bars.length / (isMobile ? 4 : 6)));
 
   bars.forEach((b, i) => {
     const x = cx(i);
@@ -683,19 +710,19 @@ function renderKlineChart(s) {
     const col = isRed ? '#ef4444' : '#22c55e';
     const bTop = py(Math.max(b.open, b.close));
     const bBot = py(Math.min(b.open, b.close));
-    const bH = Math.max(bBot - bTop, 2);
+    const bH = Math.max(bBot - bTop, 2.5);
 
     candlesHtml += `
-      <line x1="${x}" y1="${py(b.high)}" x2="${x}" y2="${py(b.low)}" stroke="${col}" stroke-width="1.4" />
-      <rect x="${x - w / 2}" y="${bTop}" width="${w}" height="${bH}" rx="1" fill="${col}" />
+      <line x1="${x}" y1="${py(b.high)}" x2="${x}" y2="${py(b.low)}" stroke="${col}" stroke-width="1.8" />
+      <rect x="${x - w / 2}" y="${bTop}" width="${w}" height="${bH}" rx="1.5" fill="${col}" />
     `;
 
     volsHtml += `
-      <rect x="${x - w / 2}" y="${vy(b.volumeLots)}" width="${w}" height="${Math.max(vBot - vy(b.volumeLots), 1)}" fill="${col}" fill-opacity="0.7" />
+      <rect x="${x - w / 2}" y="${vy(b.volumeLots)}" width="${w}" height="${Math.max(vBot - vy(b.volumeLots), 1.5)}" fill="${col}" fill-opacity="0.75" />
     `;
 
-    if (i % 8 === 0 || i === bars.length - 1) {
-      datesHtml += `<text x="${x}" y="316" text-anchor="middle" font-size="11" fill="#94a3b8">${b.date.slice(5)}</text>`;
+    if (i % dateStep === 0 || i === bars.length - 1) {
+      datesHtml += `<text x="${x}" y="${dateY}" text-anchor="middle" font-size="${fontAxis}" fill="#94a3b8">${b.date.slice(5)}</text>`;
     }
 
     hitsHtml += `<rect class="bar-hit" data-idx="${i}" x="${x - stepX / 2}" y="${yTop}" width="${stepX}" height="${vBot - yTop}" fill="transparent" style="cursor:crosshair;" />`;
@@ -718,52 +745,52 @@ function renderKlineChart(s) {
     const sy = py(stopLineVal);
     const label = held ? `🛑 我的認賠賣出線 ${fmtNum(stopLineVal)}` : `🛑 跌破認賠賣出線 ${fmtNum(stopLineVal)}`;
     refLinesHtml += `
-      <line x1="${xLeft}" y1="${sy}" x2="${xRight}" y2="${sy}" stroke="#22c55e" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.85" />
-      <text x="${xLeft + 6}" y="${Math.min(sy + 13, yBot - 3)}" font-size="11" font-weight="700" fill="#86efac">${label}</text>
+      <line x1="${xLeft}" y1="${sy}" x2="${xRight}" y2="${sy}" stroke="#22c55e" stroke-width="1.8" stroke-dasharray="6 4" opacity="0.9" />
+      <text x="${xLeft + 6}" y="${Math.min(sy + 15, yBot - 4)}" font-size="${fontRef}" font-weight="800" fill="#86efac">${label}</text>
     `;
   }
   if (targetLineVal) {
     const ty = py(targetLineVal);
     const label = held ? `🎯 我的賺錢收割線 ${fmtNum(targetLineVal)}` : `🎯 參考賺錢收割線 ${fmtNum(targetLineVal)}`;
     refLinesHtml += `
-      <line x1="${xLeft}" y1="${ty}" x2="${xRight}" y2="${ty}" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.88" />
-      <text x="${xLeft + 6}" y="${Math.max(ty - 5, yTop + 11)}" font-size="11" font-weight="700" fill="#fde047">${label}</text>
+      <line x1="${xLeft}" y1="${ty}" x2="${xRight}" y2="${ty}" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="6 4" opacity="0.92" />
+      <text x="${xLeft + 6}" y="${Math.max(ty - 6, yTop + 13)}" font-size="${fontRef}" font-weight="800" fill="#fde047">${label}</text>
     `;
   }
   if (buyCostVal) {
     const by = py(buyCostVal);
     refLinesHtml += `
-      <line x1="${xLeft}" y1="${by}" x2="${xRight}" y2="${by}" stroke="#60a5fa" stroke-width="1.2" stroke-dasharray="2 3" opacity="0.85" />
-      <text x="${xRight - 6}" y="${by - 4}" text-anchor="end" font-size="11" font-weight="700" fill="#93c5fd">📥 我的買價 ${fmtNum(buyCostVal)}</text>
+      <line x1="${xLeft}" y1="${by}" x2="${xRight}" y2="${by}" stroke="#60a5fa" stroke-width="1.5" stroke-dasharray="3 3" opacity="0.9" />
+      <text x="${xRight - 6}" y="${by - 5}" text-anchor="end" font-size="${fontRef}" font-weight="800" fill="#93c5fd">📥 買價 ${fmtNum(buyCostVal)}</text>
     `;
   }
 
-  // Render Buy ▲ and Sell ▼ Pill Badges directly on candlesticks!
-  const markers = computeChartSignals(bars, s.kline.signalType);
+  // Render Large, High-Contrast Buy ▲ and Sell ▼ Pill Badges!
   let markersHtml = '';
   markers.forEach(m => {
     const b = bars[m.idx];
-    const x = Math.min(Math.max(cx(m.idx), xLeft + 24), xRight - 24);
-    const bw = m.text.length >= 4 ? 48 : 34;
+    const bw = m.text.length >= 4 ? 60 : 42;
+    const bh = 22;
+    const x = Math.min(Math.max(cx(m.idx), xLeft + bw / 2 + 2), xRight - bw / 2 - 2);
 
     if (m.type === 'buy') {
-      const tipY = py(b.low) + 4;
-      const boxY = Math.min(tipY + 5, yBot - 17);
+      const tipY = py(b.low) + 5;
+      const boxY = Math.min(tipY + 6, yBot - bh - 1);
       markersHtml += `
         <g pointer-events="none">
-          <polygon points="${cx(m.idx)},${tipY - 2} ${cx(m.idx) - 4},${boxY} ${cx(m.idx) + 4},${boxY}" fill="#dc2626" />
-          <rect x="${x - bw / 2}" y="${boxY}" width="${bw}" height="17" rx="4" fill="#dc2626" stroke="#fca5a5" stroke-width="0.9" />
-          <text x="${x}" y="${boxY + 12}" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff">${m.text}</text>
+          <polygon points="${cx(m.idx)},${tipY - 3} ${cx(m.idx) - 5},${boxY} ${cx(m.idx) + 5},${boxY}" fill="#dc2626" />
+          <rect x="${x - bw / 2}" y="${boxY}" width="${bw}" height="${bh}" rx="5" fill="#dc2626" stroke="#fecaca" stroke-width="1.2" />
+          <text x="${x}" y="${boxY + 15.5}" text-anchor="middle" font-size="12.5" font-weight="800" fill="#ffffff">${m.text}</text>
         </g>
       `;
     } else {
-      const tipY = py(b.high) - 4;
-      const boxY = Math.max(tipY - 22, yTop + 1);
+      const tipY = py(b.high) - 5;
+      const boxY = Math.max(tipY - bh - 6, yTop + 1);
       markersHtml += `
         <g pointer-events="none">
-          <polygon points="${cx(m.idx)},${tipY + 2} ${cx(m.idx) - 4},${boxY + 17} ${cx(m.idx) + 4},${boxY + 17}" fill="#15803d" />
-          <rect x="${x - bw / 2}" y="${boxY}" width="${bw}" height="17" rx="4" fill="#15803d" stroke="#86efac" stroke-width="0.9" />
-          <text x="${x}" y="${boxY + 12}" text-anchor="middle" font-size="10.5" font-weight="800" fill="#ffffff">${m.text}</text>
+          <polygon points="${cx(m.idx)},${tipY + 3} ${cx(m.idx) - 5},${boxY + bh} ${cx(m.idx) + 5},${boxY + bh}" fill="#15803d" />
+          <rect x="${x - bw / 2}" y="${boxY}" width="${bw}" height="${bh}" rx="5" fill="#15803d" stroke="#bbf7d0" stroke-width="1.2" />
+          <text x="${x}" y="${boxY + 15.5}" text-anchor="middle" font-size="12.5" font-weight="800" fill="#ffffff">${m.text}</text>
         </g>
       `;
     }
@@ -773,16 +800,16 @@ function renderKlineChart(s) {
     ${gridHtml}
     ${refLinesHtml}
     ${candlesHtml}
-    ${showExtra ? buildMALine('ma60', '#a855f7', 1.7) : ''}
-    ${buildMALine('ma20', '#3b82f6', 2.8)}
-    ${showExtra ? buildMALine('ma5', '#f59e0b', 1.6) : ''}
+    ${showExtra ? buildMALine('ma60', '#a855f7', 2.0) : ''}
+    ${buildMALine('ma20', '#3b82f6', 3.4)}
+    ${showExtra ? buildMALine('ma5', '#f59e0b', 1.9) : ''}
     ${markersHtml}
-    <line x1="${xLeft}" y1="234" x2="${xRight}" y2="234" stroke="#334155" stroke-width="1" />
-    <text x="${xLeft - 8}" y="258" text-anchor="end" font-size="11" fill="#94a3b8">人氣(張)</text>
+    <line x1="${xLeft}" y1="${sepY}" x2="${xRight}" y2="${sepY}" stroke="#334155" stroke-width="1" />
+    <text x="${xLeft - 6}" y="${vTop + 12}" text-anchor="end" font-size="${fontAxis - 1}" fill="#94a3b8">量(張)</text>
     ${volsHtml}
     <line x1="${xLeft}" y1="${vBot}" x2="${xRight}" y2="${vBot}" stroke="#334155" stroke-width="1" />
     ${datesHtml}
-    <line id="crosshair-x" x1="0" y1="${yTop}" x2="0" y2="${vBot}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="3 3" visibility="hidden" />
+    <line id="crosshair-x" x1="0" y1="${yTop}" x2="0" y2="${vBot}" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="3 3" visibility="hidden" />
     ${hitsHtml}
   `;
 
@@ -792,7 +819,7 @@ function renderKlineChart(s) {
     const isRed = b.close >= b.open;
     const cHex = isRed ? '#fca5a5' : '#86efac';
     const aboveStr = b.ma20 ? (b.close >= b.ma20 ? '（站在藍線上✅）' : '（跌在藍線下❄️）') : '';
-    readout.innerHTML = `📅 <b>${b.date}</b> ｜ 收盤價 <span style="color:${cHex}"><b>${b.close} 元</b></span>（最高 ${b.high} / 最低 ${b.low}）｜ <span style="color:#60a5fa">藍色月線 <b>${b.ma20 ?? '--'} 元</b> ${aboveStr}</span> ｜ 人氣 <b>${fmtInt(b.volumeLots)} 張</b>`;
+    readout.innerHTML = `📅 <b>${b.date}</b> ｜ 收盤 <span style="color:${cHex}"><b>${b.close} 元</b></span>（高 ${b.high} / 低 ${b.low}）｜ <span style="color:#60a5fa">藍線 <b>${b.ma20 ?? '--'}</b> ${aboveStr}</span> ｜ 量 <b>${fmtInt(b.volumeLots)} 張</b>`;
   };
 
   showBarInfo(bars[bars.length - 1]);
@@ -819,7 +846,7 @@ function renderKlineChart(s) {
     if (!touch) return;
     const rect = svg.getBoundingClientRect();
     if (!rect.width) return;
-    const svgX = ((touch.clientX - rect.left) / rect.width) * 780;
+    const svgX = ((touch.clientX - rect.left) / rect.width) * W;
     const idx = Math.min(bars.length - 1, Math.max(0, Math.floor((svgX - xLeft) / stepX)));
     const x = cx(idx);
     cross.setAttribute('x1', x);
@@ -1066,6 +1093,29 @@ function init() {
 
   el('chk-extra-ma').addEventListener('change', (e) => {
     state.showExtraMA = e.target.checked;
+    if (state.selectedStock) renderKlineChart(state.selectedStock);
+  });
+
+  // Sync active zoom pill with initial mobile/desktop default & bind click
+  document.querySelectorAll('.zoom-pill[data-zoom]').forEach(btn => {
+    const z = Number(btn.getAttribute('data-zoom'));
+    btn.classList.toggle('active', z === state.chartZoomDays);
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.zoom-pill[data-zoom]').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      state.chartZoomDays = z;
+      if (state.selectedStock) renderKlineChart(state.selectedStock);
+    });
+  });
+
+  el('btn-tall-chart').addEventListener('click', () => {
+    state.tallChart = !state.tallChart;
+    el('btn-tall-chart').classList.toggle('active', state.tallChart);
+    el('btn-tall-chart').textContent = state.tallChart ? '🗕 恢復高度' : '⛶ 加高圖表';
+    if (state.selectedStock) renderKlineChart(state.selectedStock);
+  });
+
+  window.addEventListener('resize', () => {
     if (state.selectedStock) renderKlineChart(state.selectedStock);
   });
 

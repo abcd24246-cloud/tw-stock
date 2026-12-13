@@ -571,11 +571,41 @@ body {
   margin-bottom: 8px;
 }
 
+.chart-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.zoom-pill {
+  background: var(--bg);
+  color: #cbd5e1;
+  border: 1px solid var(--border);
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.zoom-pill:hover {
+  border-color: var(--primary);
+}
+
+.zoom-pill.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  font-weight: 700;
+}
+
 .hover-readout {
-  font-size: 0.8rem;
-  color: var(--muted);
+  font-size: 0.86rem;
+  color: #e2e8f0;
   font-variant-numeric: tabular-nums;
-  min-height: 20px;
+  min-height: 22px;
+  margin-bottom: 6px;
 }
 
 .svg-wrap {
@@ -584,7 +614,7 @@ body {
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 8px;
+  padding: 10px 6px;
 }
 
 /* Institutional 6-day mini table */
