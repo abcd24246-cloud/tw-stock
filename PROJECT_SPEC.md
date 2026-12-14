@@ -1,113 +1,171 @@
-# 台股無腦紅綠燈波段選股器 — 完整系統規格書（`PROJECT_SPEC.md`）
+# 台股小資金零股短波段看盤工具 × 純新聞趨勢專區 — 永久系統規格書（`PROJECT_SPEC.md`｜v4 最終定稿封版）
 
-本文件詳實記錄專案目前所有已實作之核心架構、官方資料源、技術指標公式、台股實戰邊界防呆鐵則與前後端／LINE 互動規格。**後續任何維護、擴充或重構，皆須嚴格遵守本文件所列之五大防呆鐵則，不得隨意退回未還原價格、美股預設公式或死板預設值。**
-
----
-
-## 一、專案架構與檔案職責
-
-* **`src/dataEngine.mjs`**：核心資料與策略引擎。負責抓取證交所（TWSE）、櫃買中心（TPEx）與 Yahoo Finance 資料、還原權息換算、三竹遞迴 KD／MACD／均線斜率運算、雙大盤紅綠燈、財報法定申報期檢核、量能與爆量出貨濾網、前波低點停損、破底翻判定、零股倉位計算（`calculateSuggestedPosition`）及移動停利評估（`evaluatePositionTrailing`）。
-* **`src/cloudStore.mjs`**：零成本雲端永久記憶庫。透過 GitHub Secret Gist（私密檔案 `tw-stock-butler-memory.json`）永久保存使用者的「盯盤持股／模擬單（`positions`）」、「自選股（`watchlist`）」、「`lineUserId`」與「LINE 最後設定單筆預算（`lineSingleBudget`）」，防止 Render 免費版 15 分鐘休眠重啟時遺失狀態。
-* **`src/lineBot.mjs`**：LINE Messaging API 推播與聊天室機器人。支援每日收盤日報推播、雙大盤查詢（`天氣`／`大盤`／`櫃買`）、短波段選股（`選股 [金額]`）、中線選股（`中線 [金額]`）、單股查詢（`2330 [金額]`／`鴻海 [金額]`）、持股追蹤（`買 股號 [買價]`、`中線買 股號 [買價]`、`賣 股號`、`持股`）與預算記憶（`預算 20000`）。
-* **`src/server.mjs`**：Node.js 原生 HTTP 伺服器（預設 `0.0.0.0:3888`），提供靜態網頁與 `/api/screener`、`/api/stock/:code`、`/api/watchlist`、`/api/positions`、`/api/line/*`、`/healthz` 端點。
-* **`public/index.html`、`public/app.js`、`public/styles.css`**：響應式前端介面（支援手機 PWA 主畫面安裝、觸控滑動查價 K 線圖、短波段 20MA／中線 60MA 一鍵切換、頂端雙大盤紅綠燈、資料日期防呆列、模式 A／模式 B 動態倉位試算與 `localStorage` 自動記憶）。
-* **`.github/workflows/daily-line-push.yml`**：GitHub Actions 排程（週一至週五台灣時間 `16:10` 自動喚醒 Render `/healthz` 並觸發 `POST /api/line/daily-push`）。
+> **長期獨立運作憲法聲明：**
+> 本系統為「零 AI API 依賴、零付費金鑰、零月租成本」之台股量化波段選股、盤中 5 分鐘賣出雷達與純新聞／官方重訊趨勢追蹤系統。**全程不串接任何 AI 模型 API、無須申請或填寫任何付費金鑰。** 後續任何維護或擴充，皆須嚴格遵守本文件所載之「六大既有防呆鐵則」與「十四項實戰封版規格」。
 
 ---
 
-## 二、不可隨意更動的五大防呆鐵則（核心憲法）
+## 一、專案檔案架構與職責
 
-### 鐵則 1：資料源、雙市場涵蓋與「張」單位統一防呆
-1. **僅使用真實官方與市場 API（嚴禁假資料或以成交量替代籌碼）**：
-   * **同時涵蓋上市（TWSE）與上櫃（TPEx）全市場普通股與 ETF**：
-     * 個股與加權指數日 K：Yahoo Finance Chart v8 API（上市 `.TW`、上櫃 `.TWO`、加權 `%5ETWII`，參數 `range=1y&interval=1d`）。
-     * 櫃買指數（OTC）日 K：因 Yahoo `^TWOII` 已下架，直接串接**櫃買中心官方歷史／當月指數 API** `https://www.tpex.org.tw/www/zh-tw/indexInfo/inx?date=YYYY/MM/01&response=json`（往前抓近 6 個月逐日日 K）並以 `https://www.tpex.org.tw/openapi/v1/tpex_index` 校驗最新交易日。
-     * 三大法人買賣超明細（近 6 個有效交易日）：
-       * 上市證交所官方：`https://www.twse.com.tw/rwd/zh/fund/T86?date=YYYYMMDD&selectType=ALLBUT0999&response=json`
-       * 上櫃櫃買中心官方：`https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date=YYYY/MM/DD&id=&response=json`
-     * 財報、月營收與本益比估值（共 6 支官方 OpenAPI）：
-       * 上市：`BWIBBU_ALL`（PE／殖利率／PB）、`t187ap05_L`（月營收 YoY／MoM）、`t187ap14_L`（季累計 EPS、營業收入、營業利益）。
-       * 上櫃：`tpex_mainboard_peratio_analysis`、`mopsfin_t187ap05_O`、`mopsfin_t187ap14_O`。
-2. **「股」與「張」單位強制統一**：
-   * 證交所、櫃買中心法人買賣超與 Yahoo Finance 成交量原始回傳單位皆為「股（Shares）」，入庫第一時間**一律除以 `1,000` 四捨五入換算為台股「張（Lots）」**，後續所有均量門檻（`MV5 > 500 張`）、量能倍數、投信鎖碼佔比與前端顯示皆以「張」為唯一基準。
-3. **Yahoo Finance 盤後 `adjclose` 空值防呆**：
-   * 台股 13:30 剛收盤時，Yahoo 最新一根 K 棒之 `indicators.adjclose[0].adjclose` 常為 `null`、`undefined` 或 `<= 0`。計算還原係數 `adjFactor = adjclose / rawClose` 時，若 `adjclose` 無效或非正有限數（`!Number.isFinite` 或 `<= 0`），**`adjFactor` 必須自動退回 `1`**（沿用當日原始開高低收），嚴防出現 `NaN` 導致當日指標崩潰。
-4. **資料日期防呆（時間戳記）**：
-   * 網頁頂端（`#data-date-bar`）與 LINE 收盤日報頂端，必須並排印出 **「最新股價日期（`latestPriceDate`）」** 與 **「最新法人籌碼日期（`latestInstDate`）」**，並自動提示兩者是否已同步至最新交易日。
+* **`public/sharedMath.mjs`**：前後端 100% 共用計價與風控數學核心。實作台股升降單位對齊 `roundToTaiwanTick(price, mode)`、元大「投資先生」合法委託價 `computeYuantaOrderPrices()`、電子零股 1 元低消／一般 20 元低消雙模式股數與精確稅費計算 `calculateSuggestedPosition()`、近 60 日結構支撐壓力與費波那契價位 `computeStructureLevels()`、以及持股動態保本與移動鎖利防線 `computeDynamicDefense()`。
+* **`public/sectorMap.mjs`**：前後端共用細分題材族群對照表與防誤匹配字典。收錄台股 17 大實戰題材（PCB/CCL、ABF載板、散熱/液冷、矽光子/CPO、重電/儲能、貨櫃/散裝/航空、AI伺服器、半導體/IC設計、先進封裝/CoWoS、記憶體、機器人、網通/低軌衛星、軍工航太、金融壽險、生技醫療）與美股熱門科技題材（AI晶片、雲端巨頭、半導體設備、電力核能、軟體SaaS），支援單股多標籤與官方數字產業代碼中文轉譯，並維護 `AMBIGUOUS_TW_NAMES`（2 字通用詞防誤匹配表）。
+* **`src/dataEngine.mjs`**：核心市場資料與四維量化選股引擎。負責建立官方上市／上櫃 `marketMap`（`.TW` / `.TWO` 動態路由）、Yahoo Finance 4 併發／350ms 限流與 `query1`/`query2` 雙網域退避重試、1 年期還原權息 K 線運算、三竹 `1/3` 遞迴 KD、MACD、雙大盤紅綠燈（TWII + OTC）、美股隔夜三大指標（`^SOX`、`^IXIC`、`TSM`）、處置股／全額交割過濾、除權息 7 日預告、盤中持股輕量即時報價與連虧熔斷評估。
+* **`src/newsEngine.mjs`**：零費用「📰 時事新聞與官方重訊趨勢專區」引擎。串接證交所／櫃買中心每日官方重大訊息公開 JSON 與 Google News／Yahoo 奇摩股市免費公開 RSS，執行 2 字通用詞與短英文代碼防誤匹配、廣告雜訊過濾、規則式事件分類（地雷／營收財報／訂單法說／一般）、同檔近 14 日合併、話題起點漲跌幅計算，以及「高檔利多出貨」技術位階交叉檢核。
+* **`src/cloudStore.mjs`**：零成本雲端永久記憶庫。透過私密 GitHub Secret Gist 雙檔案架構（`tw-stock-butler-memory.json` 與 `tw-stock-news-cache.json`，無 Token 時自動退回本機 `data/*_mirror.json`）永久保存：持股明細（含 `highestPrice` 與 `lastAlertRecord` 同日防洗版紀錄）、已平倉戰績（`closedTrades`，區分實戰／模擬）、自選股（`watchlist`）、`lineUserId`、`lineSingleBudget`、每日警報去重（`alertDedup`）與新聞重訊快取，徹底防止免費雲端主機休眠重啟遺失狀態。
+* **`src/lineBot.mjs`**：LINE Messaging API 推播與互動機器人。實作盤中 5 分鐘持股賣出雷達（`runIntradayHoldingsRadar`）、每日 08:30 美股重挫撤單警報（`runMorningUsCrashCheck`）、每日 16:10 收盤日報暨破月線（`20MA`）檢查、系統異常每日限報 1 次通報（`reportSystemErrorOncePerDay`），以及聊天室指令查股／帶預算試算。
+* **`src/server.mjs`**：Node.js 原生 HTTP 伺服器（預設 `0.0.0.0:3888`）。提供靜態資源、`APP_ACCESS_PIN` 簡易訪問密碼鎖、`CRON_SECRET` 驗證與 `< 1 秒` 非同步背景防逾時排程端點群（內建 `isRunning` 互斥鎖與台北時間常駐排程器）。
+* **`public/index.html`、`public/app.js`、`public/styles.css`**：手機優先深色介面（Dark Mode `#0f172a` / `#1e293b`），提供「🚦 台股紅綠燈選股」與「📰 時事新聞趨勢專區」雙分頁切換、無遮擋互動式日 K 線 SVG（疊加 5/20/60MA、成交量副圖、R1/R2 紅色虛線與 S1/S2 綠色虛線）及 `localStorage` 全參數自動記憶。
+* **`.github/workflows/daily-line-push.yml`**：週一至週五台北時間 `16:10` 自動喚醒雲端並觸發盤後收盤日報與持股破月線檢查。
 
 ---
 
-### 鐵則 2：技術指標暖機、還原權息與財報法定申報期容錯
-1. **1 年期歷史 K 線暖機與還原權息價**：
-   * 每檔個股固定抓取 `range=1y&interval=1d`（約 240 個交易日，高於 150～200 日暖機要求），並以每日 `adjFactor` 將歷史開、高、低、收全面換算為**向前還原權息價（Adjusted OHLC）**後，才計算所有均線（5/10/20/60MA）、KD、MACD、前波低點與破底翻（最新交易日係數為 `1`，故現價與停損價與券商實際下單價格完全一致）。
-2. **台灣三竹系統標準 `1/3` 遞迴 9 日 KD 公式（禁用美股 SMA STOCH）**：
-   * 初始值設為 `prevK = 50`、`prevD = 50`，逐根遞迴：
-     * `RSV = (當日還原收盤價 - 近9日還原最低價) / (近9日還原最高價 - 近9日還原最低價) * 100`（若高低價差為 `0` 則 `RSV = 50`）
-     * `當日 K = (2/3) * 前一日 K + (1/3) * 當日 RSV`
-     * `當日 D = (2/3) * 前一日 D + (1/3) * 當日 K`
-3. **KD ＋ MACD 動能共振邏輯（不寫死同日雙金叉）**：
-   * **MACD 多頭動能（`macdBullMomentum`）**：`DIF > MACD`（即 `OSC > 0` 紅柱），或 `OSC < 0` 但負值綠柱連續 2 日縮腳收斂（`osc > prev.osc && prev.osc > prev2.osc`）。
-   * **KD 低檔轉強（`kdLowTurnUp`）**：處於低檔區（`當日 K < 50` 或 `前日 K < 50`）發生黃金交叉（`K >= D && 前K < 前D`）或向上開口發散（`K > D && K > 前K && (K - D) >= (前K - 前D)`）。
-   * 兩者同時成立即觸發 **`🔥 KD低檔+MACD共振`**（`kdMacdResonance = true`）。
-4. **基本面獲利確認與證交法法定申報期容錯（`getStatutoryMinReportPeriods`）**：
-   * **公司賺錢條件**（非 ETF 普通股）：
-     1. 證交所／櫃買官方 `PE > 0`（官方僅對**近四季累計 EPS > 0** 之公司計算 PE，並可由 `close / PE` 反推近四季累計 EPS）且當期累計 `EPS > 0`。
-     2. 本業 **營業利益率 `opMargin = (營業利益 / 營業收入) * 100 > 0`**（金融保險業無營業利益欄位者除外）。
-     3. 最新**月營收年增率 `revYoY > 0`**。
-   * **法定申報空窗期容錯（嚴禁以單一最早公布公司季別一刀切）**：
-     * 以連續季序號 `年度(民國) * 4 + 季別` 比對台灣當前日期對應之法定最晚申報截止日（含金控與 OpenAPI 緩衝）：`04/05 前`容許去年 Q3、`04/06~05/20`容許去年 Q4、`05/21~09/02`容許當年 Q1、`09/03~12/02`容許當年 Q2、`12/03~12/31`要求當年 Q3。
-     * 月營收以連續月序號 `年度(民國) * 12 + 月份` 比對：每月 `15 日前`容許 `M-2` 月營收、`16 日起`要求 `M-1` 月營收，確保 45 天財報公布期與月初營收公布期絕不誤殺合法好股。
+## 二、所有外部免費公開 API ／ RSS 網址與欄位對應表（維修速查手冊）
+
+> 所有外部請求皆強制帶入標準瀏覽器 `User-Agent`，並具備 Timeout 與 `try/catch` 單點容錯及模糊欄位匹配（`pickFuzzyField`）。
+
+### 1. 台股基本資料與雙市場路由（`marketMap`）
+| 用途 | 免費公開網址 | 關鍵欄位對應 |
+| :--- | :--- | :--- |
+| 上市公司基本資料（`.TW`） | `https://openapi.twse.com.tw/v1/opendata/t187ap03_L` | `公司代號`、`公司簡稱`、`公司名稱`、`產業別` |
+| 上櫃公司基本資料（`.TWO`） | `https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O` | `SecuritiesCompanyCode`、`CompanyAbbreviation`、`CompanyName`、`SecuritiesIndustryCode` |
+
+### 2. 股價 K 線、即時報價與大盤／美股指數
+| 用途 | 免費公開網址 | 關鍵欄位對應與備註 |
+| :--- | :--- | :--- |
+| 台股個股 1 年日 K（還原權息） | `https://query1.finance.yahoo.com/v8/finance/chart/{CODE}.{TW\|TWO}?range=1y&interval=1d`（備援 `query2`） | `timestamp[]`、`indicators.quote[0].{open,high,low,close,volume}`、`indicators.adjclose[0].adjclose`（成交量除以 `1000` 為張；`adjclose` 空值退回係數 `1`） |
+| 盤中持股 5 分鐘輕量報價 | `https://query1.finance.yahoo.com/v8/finance/chart/{CODE}.{TW\|TWO}?range=2d&interval=5m` | `meta.regularMarketPrice`、`meta.regularMarketDayHigh`、`meta.regularMarketVolume`、`meta.regularMarketTime`（驗證台北當日且量 `> 0`） |
+| 台灣加權指數（TWII）日 K | `https://query1.finance.yahoo.com/v8/finance/chart/%5ETWII?range=9mo&interval=1d` | `timestamp[]`、`indicators.quote[0].close` |
+| 櫃買指數（OTC）歷史／當月日 K | `https://www.tpex.org.tw/www/zh-tw/indexInfo/inx?date=YYYY/MM/01&response=json` 及 `https://www.tpex.org.tw/openapi/v1/tpex_index` | `tables[0].data`（`row[0]` 日期、`row[4]` 收盤指數）；OpenAPI 為 `Date`、`Close` |
+| 隔夜美股三大指標／美股個股日 K | `https://query1.finance.yahoo.com/v8/finance/chart/{%5ESOX\|%5EIXIC\|TSM\|TICKER}?range=10d&interval=1d`（個股 `range=1y`） | 費半 `^SOX`、那指 `^IXIC`、台積電 ADR `TSM` 最新兩日 `close` 計算收盤漲跌幅 `%` |
+
+### 3. 三大法人籌碼與基本面財報／月營收／估值
+| 用途 | 免費公開網址 | 關鍵欄位對應 |
+| :--- | :--- | :--- |
+| 上市三大法人買賣超 | `https://www.twse.com.tw/rwd/zh/fund/T86?date=YYYYMMDD&selectType=ALLBUT0999&response=json` | `data[]`：`row[0]` 代號、`row[1]` 名稱、`row[4]+row[7]` 外資股數、`row[10]` 投信股數、`row[11]` 自營商股數（皆除以 `1000` 轉張） |
+| 上櫃三大法人買賣超 | `https://www.tpex.org.tw/www/zh-tw/insti/dailyTrade?type=Daily&sect=EW&date=YYYY/MM/DD&id=&response=json` | `tables[0].data[]`：`row[0]` 代號、`row[10]` 外資股數、`row[13]` 投信股數、`row[22]` 自營商股數（皆除以 `1000` 轉張） |
+| 上市本益比／殖利率／淨值比 | `https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL` | `Code`、`Name`、`PEratio`、`DividendYield`、`PBratio` |
+| 上櫃本益比／殖利率／淨值比 | `https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis` | `SecuritiesCompanyCode`、`CompanyName`、`PriceEarningRatio`、`YieldRatio`、`PriceBookRatio` |
+| 上市／上櫃月營收 | `https://openapi.twse.com.tw/v1/opendata/t187ap05_L` ／ `https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O` | `公司代號`、`資料年月`、`營業收入-去年同月增減(%)`、`營業收入-上月比較增減(%)` |
+| 上市／上櫃季損益與累計 EPS | `https://openapi.twse.com.tw/v1/opendata/t187ap14_L` ／ `https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap14_O` | `公司代號`／`SecuritiesCompanyCode`、`年度`／`Year`、`季別`、`基本每股盈餘(元)`、`營業收入`、`營業利益` |
+
+### 4. 處置股、全額交割（變更交易）與除權息預告（8 秒 Timeout 容錯）
+| 用途 | 免費公開網址 | 關鍵欄位對應 |
+| :--- | :--- | :--- |
+| 上市公布處置股票 | `https://openapi.twse.com.tw/v1/announcement/punish` | `Code`、`Name`、`DispositionPeriod`、`DispositionMeasures` |
+| 上市變更交易（全額交割） | `https://openapi.twse.com.tw/v1/exchangeReport/TWT85U` | `Code`、`Name`、`PeriodicCallAuctionTrading` |
+| 上櫃處置有價證券 | `https://www.tpex.org.tw/openapi/v1/tpex_disposal_information` | `SecuritiesCompanyCode`、`CompanyName`、`DispositionPeriod`、`DispositionReasons` |
+| 上櫃變更交易／分盤／管理 | `https://www.tpex.org.tw/openapi/v1/tpex_cmode` | 模糊匹配 `SecuritiesCompanyCode` / `Code` / `代號` |
+| 上市除權除息預告表 | `https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL`（備援 `TWT48U`） | `Date`（民國年月日）、`Code`、`Name`、`Exdividend`、`CashDividend` |
+| 上櫃除權除息預告表 | `https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost`（備援 `bulletin/prePost?response=json`） | `Date` / `除權息日期`、`Code` / `代號`、`Exdividend` / `除權息`、`CashDividend` / `現金股利` |
+
+### 5. 官方重大訊息與免費時事新聞 RSS（8 秒 Timeout 容錯，零 AI）
+| 用途 | 免費公開網址 | 關鍵欄位對應 |
+| :--- | :--- | :--- |
+| 上市公司每日重大訊息 | `https://openapi.twse.com.tw/v1/opendata/t187ap04_L` | `公司代號`、`公司名稱`、`發言日期`、`發言時間`、`主旨 `（注意官方鍵名含尾部空白，已由模糊鍵名處理）、`說明` |
+| 上櫃公司每日重大訊息 | `https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap04_O` | `SecuritiesCompanyCode`、`CompanyName`、`發言日期`、`發言時間`、`主旨`、`說明` |
+| Yahoo 奇摩股市新聞 RSS | `https://tw.stock.yahoo.com/rss?category={tw-market\|intl-markets\|research}` | 標準 RSS 2.0 `<item>`：`<title>`、`<link>`、`<pubDate>`、`<source>` |
+| Google News 財經繁中搜尋 RSS | `https://news.google.com/rss/search?q={QUERY}+when:14d&hl=zh-TW&gl=TW&ceid=TW:zh-Hant` | 標準 RSS 2.0 `<item>`：`<title>`（自動拆解尾端 ` - 媒體名`）、`<link>`、`<pubDate>`、`<source>` |
 
 ---
 
-### 鐵則 3：起漲均線斜率與成交量／爆量出貨濾網
-1. **起漲均線位階與斜率嚴格大於 0**：
-   * 短波段模式（基準 `20MA`）與中線大波段模式（基準 `60MA`）之一般買點（`buy_a`、`buy_b`），除了收盤價須站穩基準均線之上（`close > MA`），**均線 5 日斜率必須嚴格向上（`今日 MA - 5 個交易日前 MA > 0`）**；均線走平或下彎之反彈股歸為 `🟡 均線下彎(防假反彈)`，不得列入綠燈買點（唯一例外為符合鐵則 4 之「破底翻＋法人買」轉折股）。
-2. **基本流動性門檻**：
-   * 當日 **5 日均量（`MV5`）必須嚴格 `> 500 張`**（即 `> 500,000 股`），自動排除成交清淡之冷門股（僅「⭐ 自選 ＆ 持股」頁籤保留使用者手動追蹤標的）。
-3. **起漲量能與 3 倍爆量出貨剔除／低檔過熱警示（倍數參數可於頂端調整）**：
-   * **標準起漲量（`buy_a`）**：當日成交量 `> MV5 × 1.2`（預設 `1.2`，可調）且當日收紅 K（`close >= open`）或收漲（`close > prevClose`）。
-   * **爆量過熱與出貨處理（當日成交量 `> MV5 × 3.0`，預設 `3.0`，可調）**：
-     * **【直接剔除】疑似主力出貨或短線力竭（`climaxExcluded = true`）**：爆量超過 3 倍且符合以下任一項，直接從選股清單剔除：
-       1. **留長上影線**：當日有高低價差（`high > low`，若 `high === low` 為一字鎖漲停不觸發）且 `(high - close) / (high - low) > 0.5`。
-       2. **爆量收黑**：`close < open`。
-       3. **短線正乖離過大**：`(close - 20MA) / 20MA > 10%`。
-     * **【保留並加註警示】低檔強勢爆量突破（`climaxWarning = true`）**：爆量超過 3 倍但未觸發上述三項排除條件（代表起漲區實體長紅突破），保留於清單並標示 **`⚠️ 爆量過熱（防隔日震盪）`**，提醒勿於隔日開盤市價追高。
+## 三、絕對不可破壞的六大既有防呆鐵則（Regression Protection）
+
+1. **真實資料源、單位統一、雙市場尾碼路由與限流保護**：
+   * 嚴禁任何假資料或隨機模擬數據；成交量與法人買賣超入庫一律除以 `1,000` 轉為「**張**」。
+   * 盤後 `adjclose` 若為 `null`／空值／非正數，還原係數自動退回 `1`（嚴防 `NaN`）；全面採用 **1 年期** 還原權息 K 線暖機。
+   * 依官方基本資料表建立 `marketMap` 動態帶入 `.TW`（上市）或 `.TWO`（上櫃），嚴禁寫死 `.TW`（亦自動適應上櫃轉上市個股）。
+   * Yahoo 批次查詢強制帶入瀏覽器 `User-Agent`，嚴守**併發上限 4 筆、每批間隔 350ms**，遇 `429` 或 `5xx` 自動切換 `query1` / `query2` 並指數退避重試 1 次。
+2. **雙大盤紅綠燈（TWII ＋ OTC 防拉積盤）**：
+   * 綠燈：連 3 日站穩 `20MA` 與 `60MA` 之上且 `60MA` 5 日斜率 `> 0`；紅燈：連 3 日跌破雙均線且 `60MA` 斜率 `< 0`；未滿 3 日維持黃燈並標示「防誤判觀察中（第 `1/3` 或 `2/3` 日）」。
+   * 加權綠燈但櫃買黃／紅燈時，強制顯示 `⚠️ 拉積盤警戒：中小型股建議縮減部位`。
+3. **核心四維選股濾網與台灣三竹標準公式**：
+   * 籌碼追蹤外資／投信連買與 `🐋 投信重金包場`；基本面要求近四季累計 EPS > 0、營業利益率 > 0、月營收 YoY > 0，並維持證交法第 36 條法定申報期容錯（`getStatutoryMinReportPeriods`）。
+   * 收盤須站上 `20MA` 且均線 5 日斜率嚴格 `> 0`（下彎歸入 `🟡 均線下彎（防假反彈）`）；9 日 KD 嚴格採用**台灣三竹 `2/3 前值 + 1/3 RSV` 遞迴公式**（初始值 `50`），搭配 MACD 動能共振。
+4. **量能門檻與 3 倍爆量出貨過濾**：
+   * `MV5 > 500 張`；起漲量 `> MV5 × 1.2`（可調）且收紅／收漲；爆量 `> MV5 × 3.0`（可調）時若留長上影線（`> 50%`）、收黑 K 或 `20MA` 正乖離 `> 10%` 直接剔除，低檔實體長紅保留並標示 `⚠️ 爆量過熱（防隔日震盪）`。
+5. **前波低點停損與破底翻放行**：
+   * 停損基準 `前 20 日最低價 × 0.985`（`floor` 對齊合法 Tick），風險距離 `> 8%` 紅字警示勿追；`⚡ 破底翻+法人買` 放寬至收盤 `>= 20MA × 0.97` 放行。
+6. **雙模式預算、`localStorage` 與雲端永久持久化**：
+   * 維持「模式 A：直接指定單筆預算（預設不打折）」與「模式 B：總帳戶分配（套用 25% 上限）」；前端設定自動存入 `localStorage`；所有新增狀態一律持久化至雲端記憶庫，嚴禁僅存 RAM。
 
 ---
 
-### 鐵則 4：雙大盤紅綠燈、前波低點停損風控與「破底翻」放行規則
-1. **大盤（TWII）與櫃買指數（OTC）雙紅綠燈（連 3 日確認 ＋ 60MA 斜率 ＋ 防拉積盤）**：
-   * 並排計算「台灣加權指數」與「櫃買指數（OTC）」之 `20MA`、`60MA` 及 **`60MA 斜率 = 今日 60MA - 5 個交易日前 60MA`**：
-     * **🟢 綠燈（多頭）**：收盤價**連續 3 個交易日**站穩 `20MA` 與 `60MA` 之上，且 `60MA 斜率 > 0`。
-     * **🔴 紅燈（空頭）**：收盤價**連續 3 個交易日**跌破 `20MA` 與 `60MA` 之下，且 `60MA 斜率 < 0`。
-     * **🟡 黃燈（盤整）**：其餘狀況（未滿連 3 日確認時維持觀察，防止單日假突破／假跌破誤判）。
-   * **防拉積盤警戒**：當「加權指數為綠燈」但「櫃買指數為黃燈或紅燈」時，網頁頂端與 LINE 推播必須醒目顯示 **`⚠️ 拉積盤警戒：中小型股建議縮減部位`**。
-2. **前波低點自動停損計算（核心風控）**：
-   * 自動找出每檔個股過去 20 個交易日內最低價作為 **「前波低點（`swingLow20`）」**。
-   * **`建議停損價 = +(前波低點 × 0.985).toFixed(2)`**
-   * **`停損風險距離 % = +(((最新收盤價 - 建議停損價) / 最新收盤價) × 100).toFixed(2)`**
-   * 當 **停損風險距離 `> 8%`** 時（`stopRiskHigh = true`），必須以紅色警示色標註 **`⚠️ 停損距離 X.X% (>8%勿追)`**，提醒離起漲點過遠、不宜追高。
-3. **「⚡ 破底翻＋法人買」加分標籤與均線放行條件**：
-   * **判定條件**：近 3 個交易日內任一天 `d`，滿足 **`當日盤中最低價 < 該日前 20 個交易日最低價（不含當日）`** 且 **`當日收盤價 > 該前低`**，並且 **`當日外資買賣超 > 0 或 投信買賣超 > 0`**。
-   * **加分非剔除原則**：符合者貼上 **`⚡ 破底翻+法人買`** 徽章，絕不因此過濾掉其他原本符合條件之股票。
-   * **均線位階放寬規則**：因破底翻發生時股價常位於月線附近或微幅低於月線，只要該股符合「⚡ 破底翻+法人買」且最新收盤價 **`>= 20MA × 0.97`**（中線模式為 `>= 60MA × 0.97`，且未爆量出貨、正乖離 `<= 10%`），即使略低於均線或均線剛走平，亦直接放行進入可買綠燈清單（標示 `⚡ 破底翻綠燈（月線-3%內）`）。
+## 四、v4 十四項實戰封版規格與核心公式
+
+1. **台股升降單位（Tick）自動對齊與「投資先生」合法委託價**：
+   * `roundToTaiwanTick(price, mode)` 以 `1,000,000` 倍整數縮放消除浮點尾巴，嚴格依證交所 6 級距（`<10: 0.01`、`10~<50: 0.05`、`50~<100: 0.1`、`100~<500: 0.5`、`500~<1000: 1`、`>=1000: 5`）執行 `floor` / `ceil` / `nearest`。
+   * 產出投資先生可直接照抄之三價：`建議買進限價 = nearest(收盤價)`、`條件單停損觸發價 = floor(前20日低 × 0.985)`、`條件單停損委託限價 = floor(觸發價 × 0.975)`（若低於 `ceil(收盤價 × 0.90)` 參考跌停價則提示改選跌停價）。
+   * 買不起 `1 股` 時明確顯示 `❌ 本筆預算或風控額度不足 1 股，請直接跳過此標的`。
+2. **結構壓力（R1/R2）、支撐（S1/S2）、防撞天花板警示與費波那契價位**：
+   * `R1/S1` 為近 20 日高低價、`R2/S2` 為近 60 日高低價；高於現價之最近壓力距離 `< 3%` 亮 `⚠️ 逼近前高壓力（空間 X.X%），留意解套賣壓`。
+   * 以 `D = R1 - S1` 計算 `0.382 / 0.5 / 0.618` 回檔支撐與 `1.272 / 1.618` 波段擴展滿足點（台股對齊 Tick、美股小數後 2 位）。
+   * K 線圖以紅色虛線畫 `R1/R2`、綠色虛線畫 `S1/S2`，所有說明面板嚴格置於圖表容器正下方（`flex-direction: column`），零遮擋。
+3. **細分題材族群分類（`sectorMap.mjs`）與日 K 動能軌跡**：
+   * 優先顯示自訂細分題材（支援主題材＋次題材），未收錄者退回官方中文產業別；綠燈清單同題材 `>= 3` 檔時頂端提示強勢共振族群並提醒勿重壓超過 2 檔；卡片直接顯示 `K / D` 與 `MACD 柱狀體（昨 ➔ 今）`。
+4. **零股手續費方案切換與精準股數公式**：
+   * **預設 `discount1`（電子零股 1 元低消，6 折）**：
+     * `calcFee(amt) = max(floor(amt * 0.001425 * 0.6), 1)`，`calcTax(amt) = floor(amt * 0.003)`。
+     * `perShareRisk = (buyPrice - stopLossTrigger) + buyPrice * 0.001425 * 0.6 + stopLossTrigger * (0.001425 * 0.6 + 0.003)`。
+     * `maxSharesByRisk = floor(max(0, maxLossDollars - 2) / perShareRisk)`。
+     * `maxSharesByBudget = floor(max(0, effectiveBudget - 1) / (buyPrice * (1 + 0.001425 * 0.6)))`。
+     * `recommendedShares = max(0, min(maxSharesByRisk, maxSharesByBudget))`。
+   * **切換 `standard20`（一般 20 元低消）**：維持來回總緩衝 `max(round(amt * 0.006), 40)`。
+5. **零股流動性分級警示**：
+   * `500 <= MV5 < 2,000 張` 標示黃色警示 `⚠️ 零股流動性偏低（5日均量 XXX 張），盤中零股慎防價差與滑價`；`MV5 >= 2,000 張` 正常顯示。
+6. **盤中 5 分鐘「持股賣出雷達」與盤後破月線檢查**：
+   * 週一至週五台北時間 `09:00–13:30` 每 5 分鐘僅針對已登記持股查價；驗證報價日期等於今日台北日期且成交量 `> 0` 防休市誤報。
+   * 觸發 `🛑 觸及停損`（`<= 停損價`）、`🎯 達標停利`（`>= 2倍目標價`）、`💰 移動鎖利觸發`（最高曾賺 `>= +8%` 且自最高價回檔逾 `4%`）時推播 LINE，並將 `lastAlertRecord` 與 `highestPrice` 寫入雲端記憶庫確保同日同訊號最多推播 1 次；`16:10` 盤後同步檢查收盤跌破 `20MA`。
+7. **持股管家「實戰／模擬分流」＋「動態保本與移動停利防線」**：
+   * 新增持股預設為 `[模擬練習]`，可切換 `[實戰持股]`；最高獲利達 `+5% ~ <+8%` 建議上移至保本價 `ceil(買進價 × 1.008)`，達 `>= +8%` 建議上移至 `floor(highestPrice × 0.96)`。
+8. **連虧熔斷機制與總持股／同族群上限提醒**：
+   * 僅針對 `[實戰持股]` 統計：最近連虧 3 筆或當月累計虧損達月虧損上限（預設單筆預算 `20%`）時，頂端亮出紅色連虧熔斷橫幅；新增實戰持股時若總實戰持股 `>= 3` 檔或同細分題材已達 `2` 檔，跳出防重壓警示。
+9. **每日 08:30 美股隔夜重挫撤單警報**：
+   * 檢查 `^SOX <= -2.0%` 或 `^IXIC <= -2.0%` 或 `TSM <= -2.5%`，達標即推播 LINE 提醒於 `08:50` 前撤銷盤中零股買進預約單（同日雲端去重限 1 次），並於網頁頂端紅漲綠跌同步顯示。
+10. **處置股與全額交割股防護**：
+    * 自動從綠燈清單剔除處置股與變更交易股；手動查詢時頂端紅字警示圈存與流動性風險；官方 API 異常時安全降級標示「處置股狀態暫無法驗證」絕不崩潰。
+11. **除權息預告警示**：
+    * 未來 7 個日曆日（約 5 個交易日）內除權息標的自動標註提醒調整條件單停損價。
+12. **雲端防休眠喚醒接口群（`< 1 秒` 非同步回傳）＋ 系統異常主動報錯**：
+    * 三大 `/api/cron/*` 端點驗證 `?key=<CRON_SECRET>` 後透過 `isRunning` 互斥鎖在背景執行，`< 1 秒` 內立即回傳 `200 OK` JSON，避免外部排程器因 30 秒逾時停用；排程拋錯時每日最多推播 1 次 LINE 異常警報。
+13. **「📰 時事新聞與官方重訊趨勢專區」（零 AI、零費用）**：
+    * 嚴格防誤匹配（阻擋 `世界/創意/全新/大同/中砂/漢翔` 等 2 字通用詞裸匹配，阻擋 `ARM/ON/AMD/MU/F` 等短英文裸匹配，過濾促銷抽獎開箱廣告）。
+    * 同檔（`market:symbol`）近 14 日合併為單一深色卡片（左上白字粗體股名、右上等寬代號＋市場／題材標籤，台美股統一紅漲綠跌），計算話題起點收盤價至今漲跌 `%`，交叉檢核 `⚠️ 高檔利多，嚴防主力出貨（勿追高）`；點擊展開純淨無遮擋 K 線圖（含 5/20/60MA、成交量、R1/R2、S1/S2）與正下方 14 日完整時間軸。
+14. **網頁簡易訪問密碼鎖（`APP_ACCESS_PIN`）**：
+    * 設定後開啟網頁需驗證一次並存入 `localStorage`；所有寫入持股／平倉／自選股、手動刷新與觸發 LINE 推播之 API 皆強制驗證 `x-app-pin`，未通過一律回傳 `401 Unauthorized`。
 
 ---
 
-### 鐵則 5：零股友善倉位計算、自動記憶與移動停利管家
-1. **拿掉死板固定預設值 ＆ 瀏覽器 `localStorage` 自動記憶**：
-   * 網頁頂端不強迫套用 `100,000` 或 `1,000,000` 固定本金；當金額欄位為空白或 `0` 時，個股卡片與試算區統一提示 **`💡 請於上方輸入預計投入金額`**。
-   * 使用者切換模式或修改「投入金額」、「單筆最大虧損比例」、「單檔資金上限」、「量能倍數」時，即時寫入 `localStorage`，重整或下次開啟自動帶入上次設定值。
-2. **雙資金模式切換（預設模式 A 不再被 25% 打折）**：
-   * **【🎯 模式 A：直接指定單筆預算（預設，`mode: 'single'`）】**：輸入本筆想投入金額 `B`（如 `20,000` 元），直接以 `maxPosBudget = B` 為投入上限（不乘 `25%`），風控上限以等效 4 檔配置折算 `maxLossBudget = B × 4 × (riskPct / 100)`（預設 `riskPct = 1.5%`，即本筆最多虧 `6%`）。
-   * **【🏦 模式 B：依總帳戶資金分配（`mode: 'account'`）】**：輸入總帳戶本金 `C`，套用 `maxPosBudget = C × (maxPosPct / 100)`（預設 `25%`）與 `maxLossBudget = C × (riskPct / 100)`（預設 `1.5%`）。
-3. **來回最低 `40` 元手續費緩衝防呆與零股直覺格式**：
-   * 總來回稅費成本取 **`totalFee = max(最新收盤價 × 股數 × 0.006, 40)`** 攤提回每股風險 `(最新收盤價 - 建議停損價) + totalFee / 股數`（同時求解 `0.6%` 比例費率上限與 `40` 元低消上限取最小值，確保小額零股單觸及停損時實際虧損絕不超標）。
-   * **零股顯示格式**：計算結果未滿 `1,000` 股（`0 張`）時，直接顯示 **`建議買進：YYY 股 (約 ZZ,ZZZ 元)`**，不印出多餘的 `0 張`；滿 1 張以上才顯示 `X 張` 或 `X 張 YYY 股`。
-4. **LINE Bot 帶金額即時試算與雲端記憶**：
-   * 支援在 LINE 輸入 `選股 20000`、`中線 20000`、`2330 20000`、`鴻海 30000` 或 `預算 20000`，立即以該單筆預算試算建議零股股數，並自動寫入 `cloudStore.mjs`（GitHub Secret Gist）永久記住最後設定金額，供後續查詢與每日 16:10 自動收盤推播沿用。
-   * LINE 推播與查股訊息固定同步輸出：(1) 雙大盤紅綠燈與拉積盤警戒、(2) 建議停損價與風險距離 %、(3) 破底翻／爆量過熱／投信包場／動能共振標籤、(4) 建議買進股數與預估投入金額。
-5. **自動賣出提醒管家（兩段式保本鎖利 ＋ 移動停利）**：
-   * 短波段持股（`horizon: 'short'`）：最高漲幅達 `+8%` 自動將防守線墊高至成本 `+1.2%` 保本；達 `+15%` 啟動移動停利（取 `最高價 × 0.93` 與 `鎖住 55% 峰值獲利` 之較高者）。
-   * 中線大波段持股（`horizon: 'mid'`）：改守紫色 `60MA` 生命線，最高漲幅達 `+12%` 墊高至成本 `+1.8%` 保本；達 `+22%` 啟動寬版移動停利（取 `最高價 × 0.89`、`鎖住 50% 峰值獲利` 與 `60MA × 0.98` 之較高者）。
+## 五、部署環境變數完整清單（無須任何 AI API Key）
+
+| 環境變數名稱 | 必填／選填 | 用途說明 |
+| :--- | :---: | :--- |
+| `LINE_CHANNEL_ACCESS_TOKEN` | **必填**（既有） | LINE Messaging API 推播金鑰 |
+| `LINE_USER_ID` | **必填**（既有） | 接收提醒的個人 LINE User ID |
+| `GITHUB_GIST_TOKEN` | **強烈建議**（既有） | GitHub Fine-grained / Classic Token（`gist` 權限），驅動雲端永久記憶庫（Secret Gist） |
+| `APP_ACCESS_PIN` | **建議設定** | 網頁登入與所有寫入／LINE 推播敏感 API 的個人通行密碼（自訂 6–8 碼英數） |
+| `CRON_SECRET` | **建議設定** | `/api/cron/*` 外部防休眠喚醒端點的驗證密鑰（不符回傳 `403`） |
+| `LINE_CHANNEL_SECRET` | 選填 | LINE Webhook 簽章驗證密鑰 |
+| `PORT` | 選填 | HTTP 埠號（本機預設 `3888`，Render 自動注入） |
+
+---
+
+## 六、`cron-job.org` 外部免費防休眠喚醒排程設定指南
+
+為避免免費雲端主機（Render Free Tier 閒置 15 分鐘休眠）錯過盤前與盤中監控，請至免費排程服務 **[cron-job.org](https://cron-job.org/)** 建立以下 **3 組 HTTP `GET` 排程**（時區請統一選擇 **`Asia/Taipei` (UTC+8)**；系統端點已實作 `< 1 秒` 非同步背景回傳，絕不觸發 30 秒逾時）：
+
+### 排程 1：每日 08:30 美股隔夜重挫撤單警報
+* **URL**：`https://tw-stock-fygn.onrender.com/api/cron/morning-check?key=你的CRON_SECRET`
+* **執行時間（Asia/Taipei）**：週一至週五（Mon–Fri）每天 **`08:30`**（Cron 表達式：`30 8 * * 1-5`）
+* **行為**：自動檢查隔夜費半、那指、台積電 ADR 是否重挫達撤單門檻，達標立即發送 LINE 提醒於 `08:50` 前撤銷盤中零股預約單。
+
+### 排程 2：盤中 5 分鐘「持股賣出雷達」
+* **URL**：`https://tw-stock-fygn.onrender.com/api/cron/check-holdings?key=你的CRON_SECRET`
+* **執行時間（Asia/Taipei）**：週一至週五（Mon–Fri）**`09:00` 至 `13:30` 每 5 分鐘一次**（Cron 表達式：`*/5 9-13 * * 1-5`；`13:35~13:55` 會由交易時間／同日防洗版自動略過或可分拆 `*/5 9-12 * * 1-5` 與 `0-30/5 13 * * 1-5`）
+* **行為**：僅針對雲端已登記之 `[實戰]` 與 `[模擬]` 持股查價，觸發停損、2 倍目標停利或 `+8%` 後回檔 `4%` 移動鎖利時推播 LINE（同日同訊號雲端去重最多 1 次）。
+
+### 排程 3：時事新聞與官方重訊快取同步（零 LINE 額度消耗）
+* **URL**：`https://tw-stock-fygn.onrender.com/api/cron/news-sync?key=你的CRON_SECRET`
+* **執行時間（Asia/Taipei）**：每日 **`06:15`** 與 **`16:15`**（Cron 表達式：`15 6,16 * * *`）
+* **行為**：背景抓取最新 TWSE/TPEx 官方重訊與台美股財經 RSS、合併近 14 日卡片並寫入雲端快取；**此端點絕不發送 LINE 推播**，完整保留每月 200 則免費推播額度給關鍵買賣警報。
+
+*(註：每日 `16:10` 收盤日報與持股收盤破月線 `20MA` 檢查，已由專案內建 `.github/workflows/daily-line-push.yml` 自動執行；若設定了 `CRON_SECRET`，可於該 Workflow URL 同步加上 `?key=${{ secrets.CRON_SECRET }}`。)*

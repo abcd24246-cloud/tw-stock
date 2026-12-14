@@ -2,24 +2,45 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  isCloudMemoryConfigured,
   readCloudMemory,
   writeCloudMemory
 } from './cloudStore.mjs';
+import {
+  roundToTaiwanTick,
+  computeYuantaOrderPrices,
+  calculateSuggestedPosition,
+  computeStructureLevels,
+  computeDynamicDefense,
+  estimateNetPnl
+} from '../public/sharedMath.mjs';
+import {
+  resolveStockSector,
+  normalizeOfficialIndustry
+} from '../public/sectorMap.mjs';
+
+export {
+  roundToTaiwanTick,
+  computeYuantaOrderPrices,
+  calculateSuggestedPosition,
+  computeStructureLevels,
+  computeDynamicDefense,
+  estimateNetPnl
+};
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const CACHE_DIR = path.join(ROOT_DIR, 'data', 'cache');
 const WATCHLIST_FILE = path.join(ROOT_DIR, 'data', 'watchlist.json');
 const POSITIONS_FILE = path.join(ROOT_DIR, 'data', 'positions.json');
+const CLOSED_TRADES_FILE = path.join(ROOT_DIR, 'data', 'closed_trades.json');
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+export const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 async function ensureDirs() {
   await fs.mkdir(CACHE_DIR, { recursive: true });
 }
 
-function parseNum(val) {
+export function parseNum(val) {
   if (val === null || val === undefined) return null;
   const cleaned = String(val).replace(/,/g, '').trim();
   if (!cleaned || cleaned === '-' || cleaned === '--' || cleaned === 'N/A') return null;
@@ -27,14 +48,96 @@ function parseNum(val) {
   return Number.isFinite(n) ? n : null;
 }
 
-function formatYMD(dateObj) {
+export function formatYMD(dateObj) {
   const y = dateObj.getFullYear();
   const m = String(dateObj.getMonth() + 1).padStart(2, '0');
   const d = String(dateObj.getDate()).padStart(2, '0');
   return { compact: `${y}${m}${d}`, slash: `${y}/${m}/${d}`, iso: `${y}-${m}-${d}` };
 }
 
-async function readJsonCache(key, maxAgeMs = Infinity) {
+/**
+ * 取得台北時間（Asia/Taipei, UTC+8）之日期與時分秒資訊
+ */
+export function getTaipeiNow(now = new Date()) {
+  const tw = new Date(now.getTime() + 8 * 3600 * 1000);
+  const y = tw.getUTCFullYear();
+  const m = String(tw.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(tw.getUTCDate()).padStart(2, '0');
+  const hh = String(tw.getUTCHours()).padStart(2, '0');
+  const mm = String(tw.getUTCMinutes()).padStart(2, '0');
+  const ss = String(tw.getUTCSeconds()).padStart(2, '0');
+  const dayOfWeek = tw.getUTCDay(); // 0=Sun .. 6=Sat
+  const hmNum = tw.getUTCHours() * 100 + tw.getUTCMinutes();
+  return {
+    date: `${y}-${m}-${d}`,
+    ym: `${y}-${m}`,
+    compact: `${y}${m}${d}`,
+    time: `${hh}:${mm}:${ss}`,
+    hm: `${hh}:${mm}`,
+    hmNum,
+    dayOfWeek,
+    isWeekday: dayOfWeek >= 1 && dayOfWeek <= 5
+  };
+}
+
+/**
+ * 解析民國／西元日期字串為標準 YYYY-MM-DD（支援 1151214、115/12/16、115年12月14日、20261214、2026-12-14）
+ */
+export function parseRocOrIsoDate(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  let m = s.match(/^(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/);
+  if (m) {
+    return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  }
+  m = s.match(/^(\d{2,3})[-/年](\d{1,2})[-/月](\d{1,2})/);
+  if (m) {
+    const y = Number(m[1]) + 1911;
+    return `${y}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  }
+  m = s.match(/^(\d{8})$/);
+  if (m) {
+    const yr = Number(s.slice(0, 4));
+    if (yr >= 1990 && yr <= 2100) {
+      return `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
+    }
+  }
+  m = s.match(/^(\d{6,7})$/);
+  if (m) {
+    const dPart = s.slice(-2);
+    const mPart = s.slice(-4, -2);
+    const yPart = Number(s.slice(0, -4)) + 1911;
+    if (yPart >= 1990 && yPart <= 2100 && Number(mPart) >= 1 && Number(mPart) <= 12) {
+      return `${yPart}-${mPart}-${dPart}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * 模糊欄位鍵名查找（防官方 OpenAPI 微調欄位名稱或尾部空白，如 "主旨 "）
+ */
+export function pickFuzzyField(row, candidates = []) {
+  if (!row || typeof row !== 'object') return undefined;
+  for (const key of candidates) {
+    if (row[key] !== undefined && row[key] !== null && String(row[key]).trim() !== '') {
+      return row[key];
+    }
+  }
+  const entries = Object.entries(row);
+  for (const cand of candidates) {
+    const lowerCand = cand.toLowerCase();
+    for (const [k, v] of entries) {
+      const cleanK = k.trim().toLowerCase();
+      if ((cleanK === lowerCand || cleanK.includes(lowerCand)) && v !== undefined && v !== null && String(v).trim() !== '') {
+        return v;
+      }
+    }
+  }
+  return undefined;
+}
+
+export async function readJsonCache(key, maxAgeMs = Infinity) {
   try {
     const file = path.join(CACHE_DIR, `${key}.json`);
     const stat = await fs.stat(file);
@@ -46,13 +149,13 @@ async function readJsonCache(key, maxAgeMs = Infinity) {
   }
 }
 
-async function writeJsonCache(key, data) {
+export async function writeJsonCache(key, data) {
   await ensureDirs();
   const file = path.join(CACHE_DIR, `${key}.json`);
   await fs.writeFile(file, JSON.stringify(data), 'utf8');
 }
 
-async function fetchJson(url, timeoutMs = 12000) {
+export async function fetchJson(url, timeoutMs = 12000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -61,23 +164,194 @@ async function fetchJson(url, timeoutMs = 12000) {
       signal: ctrl.signal
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return await res.json();
+    const text = await res.text();
+    if (!text || text.trim().startsWith('<')) {
+      throw new Error('Non-JSON response received');
+    }
+    return JSON.parse(text);
   } finally {
     clearTimeout(timer);
   }
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Yahoo Finance 防擋爬蟲與限流切換請求（帶標準 User-Agent，遇 429 / 5xx / 逾時自動切換 query1/query2 並指數退避重試 1 次）
+ */
+let yahooPreferredHostIdx = 0;
+const YAHOO_HOSTS = ['https://query1.finance.yahoo.com', 'https://query2.finance.yahoo.com'];
+
+export async function fetchYahooJson(pathAndQuery, timeoutMs = 9000) {
+  const primaryHost = YAHOO_HOSTS[yahooPreferredHostIdx % 2];
+  const backupHost = YAHOO_HOSTS[(yahooPreferredHostIdx + 1) % 2];
+  const hosts = [primaryHost, backupHost];
+
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const host = hosts[attempt];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const res = await fetch(`${host}${pathAndQuery}`, {
+        headers: {
+          'User-Agent': UA,
+          'Accept': 'application/json, text/plain, */*',
+          'Accept-Language': 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7'
+        },
+        signal: ctrl.signal
+      });
+      if (res.status === 429 || res.status >= 500) {
+        yahooPreferredHostIdx = (yahooPreferredHostIdx + 1) % 2;
+        throw new Error(`Yahoo HTTP ${res.status}`);
+      }
+      if (!res.ok) {
+        throw new Error(`Yahoo HTTP ${res.status}`);
+      }
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        const backoffMs = 600 + Math.floor(Math.random() * 300);
+        await sleep(backoffMs);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr || new Error('Yahoo Finance request failed');
+}
+
+/**
+ * Yahoo Finance 批次限流控制器（併發上限 4 筆、每批間隔 350ms）
+ */
+export async function mapYahooBatched(items, fn, opts = {}) {
+  const concurrency = Math.min(4, Math.max(1, Number(opts.concurrency) || 4));
+  const batchDelayMs = opts.batchDelayMs !== undefined ? Number(opts.batchDelayMs) : 350;
+  const results = new Array(items.length);
+
+  for (let start = 0; start < items.length; start += concurrency) {
+    const slice = items.slice(start, start + concurrency);
+    await Promise.all(
+      slice.map(async (item, offset) => {
+        const idx = start + offset;
+        results[idx] = await fn(item, idx);
+      })
+    );
+    if (start + concurrency < items.length && batchDelayMs > 0) {
+      await sleep(batchDelayMs);
+    }
+  }
+  return results;
+}
+
+// 全域上市／上櫃代碼尾碼路由快取（TWSE -> .TW, TPEX -> .TWO）
+const runtimeMarketMap = new Map(); // code -> { market: 'TWSE'|'TPEX', suffix: '.TW'|'.TWO', name: '', fullName: '' }
+
+export function registerMarketCode(code, market, name = '', fullName = '') {
+  if (!code) return;
+  const c = String(code).trim().toUpperCase();
+  if (!c) return;
+  const m = market === 'TPEX' || market === 'TWO' ? 'TPEX' : 'TWSE';
+  const existing = runtimeMarketMap.get(c);
+  runtimeMarketMap.set(c, {
+    code: c,
+    market: m,
+    suffix: m === 'TPEX' ? '.TWO' : '.TW',
+    name: name ? String(name).trim() : (existing?.name || c),
+    fullName: fullName ? String(fullName).trim() : (existing?.fullName || '')
+  });
+}
+
+export async function ensureMarketMap(forceRefresh = false) {
+  if (!forceRefresh && runtimeMarketMap.size >= 1500) {
+    return runtimeMarketMap;
+  }
+  const cacheKey = `market_map_v1_${formatYMD(new Date()).compact}`;
+  if (!forceRefresh) {
+    const cached = await readJsonCache(cacheKey, 24 * 3600 * 1000);
+    if (cached && typeof cached === 'object') {
+      for (const [c, info] of Object.entries(cached)) {
+        runtimeMarketMap.set(c, info);
+      }
+      if (runtimeMarketMap.size >= 1000) return runtimeMarketMap;
+    }
+  }
+
+  const [twseBasic, tpexBasic] = await Promise.allSettled([
+    fetchJson('https://openapi.twse.com.tw/v1/opendata/t187ap03_L', 9000),
+    fetchJson('https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap03_O', 9000)
+  ]);
+
+  if (twseBasic.status === 'fulfilled' && Array.isArray(twseBasic.value)) {
+    for (const r of twseBasic.value) {
+      const code = pickFuzzyField(r, ['公司代號', 'Code']);
+      const shortName = pickFuzzyField(r, ['公司簡稱', 'Name']);
+      const fullName = pickFuzzyField(r, ['公司名稱', 'CompanyName']);
+      if (code) registerMarketCode(code, 'TWSE', shortName || fullName, fullName);
+    }
+  }
+
+  if (tpexBasic.status === 'fulfilled' && Array.isArray(tpexBasic.value)) {
+    for (const r of tpexBasic.value) {
+      const code = pickFuzzyField(r, ['SecuritiesCompanyCode', '公司代號', 'Code']);
+      const shortName = pickFuzzyField(r, ['CompanyAbbreviation', '公司簡稱']);
+      const fullName = pickFuzzyField(r, ['CompanyName', '公司名稱']);
+      if (code) registerMarketCode(code, 'TPEX', shortName || fullName, fullName);
+    }
+  }
+
+  if (runtimeMarketMap.size > 0) {
+    await writeJsonCache(cacheKey, Object.fromEntries(runtimeMarketMap));
+  }
+  return runtimeMarketMap;
+}
+
+export function getMarketRouting(code, fallbackMarket = '') {
+  const c = String(code || '').trim().toUpperCase();
+  const hit = runtimeMarketMap.get(c);
+  if (hit) {
+    return {
+      market: hit.market,
+      primarySuffix: hit.suffix,
+      suffixes: hit.market === 'TPEX' ? ['.TWO', '.TW'] : ['.TW', '.TWO'],
+      name: hit.name,
+      fullName: hit.fullName
+    };
+  }
+  const isTpex = fallbackMarket === 'TPEX' || fallbackMarket === 'TWO';
+  return {
+    market: isTpex ? 'TPEX' : 'TWSE',
+    primarySuffix: isTpex ? '.TWO' : '.TW',
+    suffixes: isTpex ? ['.TWO', '.TW'] : ['.TW', '.TWO'],
+    name: c,
+    fullName: ''
+  };
+}
+
+export function getRuntimeMarketMap() {
+  return runtimeMarketMap;
 }
 
 // Fetch TWSE + TPEx institutional net buy/sell for a specific date (YYYYMMDD / YYYY/MM/DD)
 async function fetchDailyInstitutional(dateObj) {
   const { compact, slash, iso } = formatYMD(dateObj);
   const dayOfWeek = dateObj.getDay();
-  if (dayOfWeek === 0 || dayOfWeek === 6) return null; // Skip weekends
+  if (dayOfWeek === 0 || dayOfWeek === 6) return null;
 
   const cacheKey = `inst_${compact}`;
-  // Past dates (> 20 hours ago) never change; today's data refreshes every 2 hours
   const isToday = compact === formatYMD(new Date()).compact;
   const cached = await readJsonCache(cacheKey, isToday ? 2 * 3600 * 1000 : 30 * 24 * 3600 * 1000);
-  if (cached) return cached.empty ? null : cached;
+  if (cached) {
+    if (!cached.empty && cached.records) {
+      for (const rec of Object.values(cached.records)) {
+        registerMarketCode(rec.code, rec.market, rec.name);
+      }
+    }
+    return cached.empty ? null : cached;
+  }
 
   const [twseRes, tpexRes] = await Promise.allSettled([
     fetchJson(`https://www.twse.com.tw/rwd/zh/fund/T86?date=${compact}&selectType=ALLBUT0999&response=json`),
@@ -94,12 +368,14 @@ async function fetchDailyInstitutional(dateObj) {
       for (const row of twseRes.value.data) {
         const code = String(row[0] || '').trim();
         if (!code) continue;
+        const name = String(row[1] || '').trim();
         const foreignShares = (parseNum(row[4]) || 0) + (parseNum(row[7]) || 0);
         const trustShares = parseNum(row[10]) || 0;
         const dealerShares = parseNum(row[11]) || 0;
+        registerMarketCode(code, 'TWSE', name);
         records[code] = {
           code,
-          name: String(row[1] || '').trim(),
+          name,
           market: 'TWSE',
           foreignLots: Math.round(foreignShares / 1000),
           trustLots: Math.round(trustShares / 1000),
@@ -115,12 +391,14 @@ async function fetchDailyInstitutional(dateObj) {
     for (const row of tpexTable.data) {
       const code = String(row[0] || '').trim();
       if (!code || records[code]) continue;
+      const name = String(row[1] || '').trim();
       const foreignShares = parseNum(row[10]) || 0;
       const trustShares = parseNum(row[13]) || 0;
       const dealerShares = parseNum(row[22]) || 0;
+      registerMarketCode(code, 'TPEX', name);
       records[code] = {
         code,
-        name: String(row[1] || '').trim(),
+        name,
         market: 'TPEX',
         foreignLots: Math.round(foreignShares / 1000),
         trustLots: Math.round(trustShares / 1000),
@@ -130,7 +408,6 @@ async function fetchDailyInstitutional(dateObj) {
   }
 
   if (!hasTwse && !hasTpex) {
-    // Only permanently cache empty holiday if date is in the past (before today)
     if (!isToday) {
       await writeJsonCache(cacheKey, { empty: true, date: iso });
     }
@@ -144,11 +421,9 @@ async function fetchDailyInstitutional(dateObj) {
   return payload;
 }
 
-// Fetch last N valid trading days of institutional data
 async function getRecentInstitutionalHistory(targetDays = 6) {
   const days = [];
   const cursor = new Date();
-  // If before 15:30 Taiwan time, today's institutional report might not be out yet; probe anyway!
   let attempts = 0;
   while (days.length < targetDays && attempts < 18) {
     const d = new Date(cursor);
@@ -157,18 +432,24 @@ async function getRecentInstitutionalHistory(targetDays = 6) {
     if (d.getDay() === 0 || d.getDay() === 6) continue;
     const daily = await fetchDailyInstitutional(d);
     if (daily && daily.count > 100) {
-      days.push(daily); // Ordered newest -> oldest!
+      days.push(daily);
     }
   }
   return days;
 }
 
-// Fetch all TWSE + TPEx fundamentals (Monthly Revenue YoY, Quarterly EPS, PE, Yield)
+// Fetch all TWSE + TPEx fundamentals (Monthly Revenue YoY, Quarterly EPS, PE, Yield) + populate marketMap
 async function getAllFundamentals(forceRefresh = false) {
-  const cacheKey = `fundamentals_v2_${formatYMD(new Date()).compact}`;
+  await ensureMarketMap(forceRefresh);
+  const cacheKey = `fundamentals_v3_${formatYMD(new Date()).compact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 6 * 3600 * 1000);
-    if (cached) return cached;
+    if (cached) {
+      for (const item of Object.values(cached)) {
+        registerMarketCode(item.code, item.market, item.name);
+      }
+      return cached;
+    }
   }
 
   const [twsePE, twseRev, twseEps, tpexPE, tpexRev, tpexEps] = await Promise.allSettled([
@@ -184,10 +465,13 @@ async function getAllFundamentals(forceRefresh = false) {
   const ensure = (code, name, market) => {
     if (!code) return null;
     const c = String(code).trim();
+    const mm = runtimeMarketMap.get(c);
+    const shortName = mm?.name && mm.name !== c ? mm.name : (name ? String(name).trim() : c);
+    registerMarketCode(c, market, shortName);
     if (!map[c]) {
       map[c] = {
         code: c,
-        name: name ? String(name).trim() : c,
+        name: shortName,
         market,
         industry: '',
         pe: null,
@@ -203,7 +487,7 @@ async function getAllFundamentals(forceRefresh = false) {
         opMargin: null
       };
     } else if (name && map[c].name === c) {
-      map[c].name = String(name).trim();
+      map[c].name = shortName;
     }
     return map[c];
   };
@@ -212,6 +496,10 @@ async function getAllFundamentals(forceRefresh = false) {
     for (const r of twsePE.value) {
       const item = ensure(r.Code, r.Name, 'TWSE');
       if (!item) continue;
+      if (r.Name) {
+        item.name = String(r.Name).trim();
+        registerMarketCode(item.code, 'TWSE', item.name);
+      }
       item.pe = parseNum(r.PEratio);
       item.dividendYield = parseNum(r.DividendYield);
       item.pb = parseNum(r.PBratio);
@@ -222,7 +510,7 @@ async function getAllFundamentals(forceRefresh = false) {
     for (const r of twseRev.value) {
       const item = ensure(r['公司代號'], r['公司名稱'], 'TWSE');
       if (!item) continue;
-      item.industry = r['產業別'] || item.industry;
+      item.industry = normalizeOfficialIndustry(r['產業別'] || item.industry, item.code);
       item.revYoY = parseNum(r['營業收入-去年同月增減(%)']);
       item.revMoM = parseNum(r['營業收入-上月比較增減(%)']);
       item.revMonth = r['資料年月'] || '';
@@ -233,7 +521,7 @@ async function getAllFundamentals(forceRefresh = false) {
     for (const r of twseEps.value) {
       const item = ensure(r['公司代號'], null, 'TWSE');
       if (!item) continue;
-      item.industry = item.industry || r['產業別'] || '';
+      item.industry = normalizeOfficialIndustry(item.industry || r['產業別'] || '', item.code);
       item.eps = parseNum(r['基本每股盈餘(元)']);
       const yr = parseNum(r['年度']);
       const q = parseNum(r['季別']);
@@ -252,6 +540,10 @@ async function getAllFundamentals(forceRefresh = false) {
     for (const r of tpexPE.value) {
       const item = ensure(r.SecuritiesCompanyCode, r.CompanyName, 'TPEX');
       if (!item) continue;
+      if (r.CompanyName) {
+        item.name = String(r.CompanyName).trim();
+        registerMarketCode(item.code, 'TPEX', item.name);
+      }
       item.pe = parseNum(r.PriceEarningRatio);
       item.dividendYield = parseNum(r.YieldRatio);
       item.pb = parseNum(r.PriceBookRatio);
@@ -262,7 +554,7 @@ async function getAllFundamentals(forceRefresh = false) {
     for (const r of tpexRev.value) {
       const item = ensure(r['公司代號'], r['公司名稱'], 'TPEX');
       if (!item) continue;
-      item.industry = r['產業別'] || item.industry;
+      item.industry = normalizeOfficialIndustry(r['產業別'] || item.industry, item.code);
       item.revYoY = parseNum(r['營業收入-去年同月增減(%)']);
       item.revMoM = parseNum(r['營業收入-上月比較增減(%)']);
       item.revMonth = r['資料年月'] || '';
@@ -273,7 +565,7 @@ async function getAllFundamentals(forceRefresh = false) {
     for (const r of tpexEps.value) {
       const item = ensure(r.SecuritiesCompanyCode || r['公司代號'], null, 'TPEX');
       if (!item) continue;
-      item.industry = item.industry || r['產業別'] || '';
+      item.industry = normalizeOfficialIndustry(item.industry || r['產業別'] || '', item.code);
       item.eps = parseNum(r['基本每股盈餘'] ?? r['基本每股盈餘(元)']);
       const yrRaw = r.Year || r['年度'];
       const qRaw = r['季別'];
@@ -292,6 +584,254 @@ async function getAllFundamentals(forceRefresh = false) {
 
   await writeJsonCache(cacheKey, map);
   return map;
+}
+
+/**
+ * 【規格 10】處置股與全額交割股防護（8 秒 Timeout ＋ try/catch 容錯 ＋ 模糊鍵名匹配）
+ */
+export async function fetchRestrictedStocksMap(forceRefresh = false, customFetcher = fetchJson) {
+  const todayIso = getTaipeiNow().date;
+  const cacheKey = `restricted_v1_${todayIso.replace(/-/g, '')}`;
+  if (!forceRefresh && customFetcher === fetchJson) {
+    const cached = await readJsonCache(cacheKey, 2 * 3600 * 1000);
+    if (cached) return cached;
+  }
+
+  const urls = [
+    { type: 'disposal', label: 'TWSE處置股', url: 'https://openapi.twse.com.tw/v1/announcement/punish' },
+    { type: 'altered', label: 'TWSE變更交易', url: 'https://openapi.twse.com.tw/v1/exchangeReport/TWT85U' },
+    { type: 'disposal', label: 'TPEx處置股', url: 'https://www.tpex.org.tw/openapi/v1/tpex_disposal_information' },
+    { type: 'altered', label: 'TPEx變更交易', url: 'https://www.tpex.org.tw/openapi/v1/tpex_cmode' }
+  ];
+
+  const settled = await Promise.allSettled(
+    urls.map(u => customFetcher(u.url, 8000))
+  );
+
+  let anySuccess = false;
+  const map = {}; // code -> { code, isDisposal, isAltered, period, reason }
+
+  const isPeriodStillActive = (periodStr) => {
+    if (!periodStr) return true;
+    const parts = String(periodStr).split(/[～~\-至到]/).map(s => s.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      const endIso = parseRocOrIsoDate(parts[parts.length - 1]);
+      if (endIso && endIso < todayIso) return false;
+    }
+    return true;
+  };
+
+  settled.forEach((res, idx) => {
+    const meta = urls[idx];
+    if (res.status !== 'fulfilled' || !Array.isArray(res.value)) return;
+    anySuccess = true;
+
+    for (const row of res.value) {
+      const rawCode = pickFuzzyField(row, ['Code', 'SecuritiesCompanyCode', '公司代號', '證券代號', '代號']);
+      if (!rawCode) continue;
+      const code = String(rawCode).trim().toUpperCase();
+      if (!/^[0-9A-Z]{4,6}$/.test(code)) continue;
+
+      const period = pickFuzzyField(row, ['DispositionPeriod', '處置起迄時間', '處置期間']) || '';
+      if (meta.type === 'disposal' && !isPeriodStillActive(period)) {
+        continue;
+      }
+
+      const measure = pickFuzzyField(row, ['DispositionMeasures', 'ReasonsOfDisposition', 'DispositionReasons', '處置措施', '交易方式', '變更交易']) || meta.label;
+      if (!map[code]) {
+        map[code] = {
+          code,
+          isDisposal: false,
+          isAltered: false,
+          period: String(period).trim(),
+          reason: String(measure).trim()
+        };
+      }
+      if (meta.type === 'disposal') map[code].isDisposal = true;
+      if (meta.type === 'altered') map[code].isAltered = true;
+    }
+  });
+
+  const payload = {
+    verified: anySuccess,
+    verifyNote: anySuccess ? '已同步證交所／櫃買中心最新處置與變更交易名單' : '處置股狀態暫無法驗證',
+    updatedAt: new Date().toISOString(),
+    map
+  };
+
+  if (anySuccess && customFetcher === fetchJson) {
+    await writeJsonCache(cacheKey, payload);
+  }
+  return payload;
+}
+
+/**
+ * 【規格 11】除權息預告警示（未來 5 個交易日／7 個日曆日內除權息）
+ */
+export async function fetchExDividendMap(forceRefresh = false, customFetcher = fetchJson) {
+  const twNow = getTaipeiNow();
+  const todayIso = twNow.date;
+  const cacheKey = `exdiv_v1_${twNow.compact}`;
+  if (!forceRefresh && customFetcher === fetchJson) {
+    const cached = await readJsonCache(cacheKey, 4 * 3600 * 1000);
+    if (cached) return cached;
+  }
+
+  const plus7 = new Date(Date.now() + 8 * 3600 * 1000 + 7 * 24 * 3600 * 1000);
+  const maxIso = `${plus7.getUTCFullYear()}-${String(plus7.getUTCMonth() + 1).padStart(2, '0')}-${String(plus7.getUTCDate()).padStart(2, '0')}`;
+
+  const endpoints = [
+    'https://openapi.twse.com.tw/v1/exchangeReport/TWT48U_ALL',
+    'https://openapi.twse.com.tw/v1/exchangeReport/TWT48U',
+    'https://www.tpex.org.tw/openapi/v1/tpex_exright_prepost',
+    'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_exright_preannounce',
+    'https://www.tpex.org.tw/www/zh-tw/bulletin/prePost?response=json'
+  ];
+
+  const settled = await Promise.allSettled(endpoints.map(u => customFetcher(u, 8000)));
+  let anySuccess = false;
+  const map = {}; // code -> { code, date, type, cashDividend }
+
+  const recordExDiv = (rawCode, rawDate, rawType, rawCash) => {
+    if (!rawCode || !rawDate) return;
+    const code = String(rawCode).trim().toUpperCase();
+    const iso = parseRocOrIsoDate(rawDate);
+    if (!iso) return;
+    if (iso >= todayIso && iso <= maxIso) {
+      if (!map[code] || iso < map[code].date) {
+        map[code] = {
+          code,
+          date: iso,
+          type: String(rawType || '除權息').trim(),
+          cashDividend: parseNum(rawCash)
+        };
+      }
+    }
+  };
+
+  for (const res of settled) {
+    if (res.status !== 'fulfilled' || !res.value) continue;
+    const val = res.value;
+    if (Array.isArray(val)) {
+      anySuccess = true;
+      for (const row of val) {
+        const code = pickFuzzyField(row, ['Code', 'SecuritiesCompanyCode', '股票代號', '公司代號', '代號']);
+        const dt = pickFuzzyField(row, ['Date', 'ExDate', '除權息日期', '除權除息日期']);
+        const tp = pickFuzzyField(row, ['Exdividend', 'Type', '除權息', '權息']);
+        const cash = pickFuzzyField(row, ['CashDividend', '現金股利']);
+        recordExDiv(code, dt, tp, cash);
+      }
+    } else if (Array.isArray(val?.tables?.[0]?.data)) {
+      anySuccess = true;
+      for (const row of val.tables[0].data) {
+        recordExDiv(row[1], row[0], row[3], row[7]);
+      }
+    } else if (Array.isArray(val?.data)) {
+      anySuccess = true;
+      for (const row of val.data) {
+        recordExDiv(row[1], row[0], row[3], row[7]);
+      }
+    }
+  }
+
+  const payload = {
+    verified: anySuccess,
+    todayIso,
+    maxIso,
+    map
+  };
+  if (anySuccess && customFetcher === fetchJson) {
+    await writeJsonCache(cacheKey, payload);
+  }
+  return payload;
+}
+
+/**
+ * 【規格 9】抓取美股隔夜三大風向指標：費城半導體 (^SOX)、那斯達克 (^IXIC)、台積電 ADR (TSM)
+ */
+export async function fetchUsOvernightSnapshot(forceRefresh = false) {
+  const twNow = getTaipeiNow();
+  const cacheKey = `us_overnight_v1_${twNow.compact}_${Math.floor(twNow.hmNum / 30)}`;
+  if (!forceRefresh) {
+    const cached = await readJsonCache(cacheKey, 20 * 60 * 1000);
+    if (cached) return cached;
+  }
+
+  const targets = [
+    { key: 'sox', symbol: '%5ESOX', displaySymbol: '^SOX', name: '費城半導體', crashThreshold: -2.0 },
+    { key: 'ixic', symbol: '%5EIXIC', displaySymbol: '^IXIC', name: '那斯達克', crashThreshold: -2.0 },
+    { key: 'tsm', symbol: 'TSM', displaySymbol: 'TSM', name: '台積電ADR', crashThreshold: -2.5 }
+  ];
+
+  const results = {};
+  await Promise.all(targets.map(async (t) => {
+    try {
+      const json = await fetchYahooJson(`/v8/finance/chart/${t.symbol}?range=10d&interval=1d`, 8500);
+      const r = json?.chart?.result?.[0];
+      const ts = r?.timestamp || [];
+      const closes = r?.indicators?.quote?.[0]?.close || [];
+      const valid = [];
+      for (let i = 0; i < ts.length; i++) {
+        const c = closes[i];
+        if (c !== null && c !== undefined && Number.isFinite(Number(c)) && Number(c) > 0) {
+          valid.push({
+            date: new Date(ts[i] * 1000).toISOString().slice(0, 10),
+            close: +Number(c).toFixed(2)
+          });
+        }
+      }
+      if (valid.length >= 2) {
+        const last = valid[valid.length - 1];
+        const prev = valid[valid.length - 2];
+        const change = +(last.close - prev.close).toFixed(2);
+        const changePct = prev.close > 0 ? +(((last.close - prev.close) / prev.close) * 100).toFixed(2) : 0;
+        results[t.key] = {
+          symbol: t.displaySymbol,
+          name: t.name,
+          date: last.date,
+          close: last.close,
+          prevClose: prev.close,
+          change,
+          changePct,
+          crashTriggered: changePct <= t.crashThreshold,
+          threshold: t.crashThreshold
+        };
+      }
+    } catch (err) {
+      results[t.key] = {
+        symbol: t.displaySymbol,
+        name: t.name,
+        date: '',
+        close: null,
+        change: 0,
+        changePct: 0,
+        crashTriggered: false,
+        threshold: t.crashThreshold,
+        error: err.message
+      };
+    }
+  }));
+
+  const sox = results.sox || {};
+  const ixic = results.ixic || {};
+  const tsm = results.tsm || {};
+  const crashAlert = Boolean(sox.crashTriggered || ixic.crashTriggered || tsm.crashTriggered);
+  const fmtPct = (v) => (v === null || v === undefined || Number.isNaN(v)) ? '--%' : `${v > 0 ? '+' : ''}${Number(v).toFixed(2)}%`;
+
+  const alertMessage = crashAlert
+    ? `🚨 美股隔夜重挫（費半 ${fmtPct(sox.changePct)}、那指 ${fmtPct(ixic.changePct)}、台積ADR ${fmtPct(tsm.changePct)}）！台股 09:00 恐跳空開低，請於 08:50 前確認並撤銷「投資先生」盤中零股買進預約單！`
+    : '';
+
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    sox,
+    ixic,
+    tsm,
+    crashAlert,
+    alertMessage
+  };
+  await writeJsonCache(cacheKey, payload);
+  return payload;
 }
 
 // Evaluate single market index (TAIEX or OTC) with 3-consecutive-day anti-whipsaw rule & 60MA 5-day slope
@@ -329,13 +869,11 @@ function evaluateIndexTrafficLight(name, bars) {
   const change = +(last.close - prev.close).toFixed(2);
   const changePct = prev.close > 0 ? +((change / prev.close) * 100).toFixed(2) : 0;
 
-  // 60MA slope = Today's 60MA - 5-trading-days-ago 60MA
   const ref5 = bars[n - 6];
   const ma60Slope = (last.ma60 !== null && ref5?.ma60 !== null && ref5?.ma60 !== undefined)
     ? +(last.ma60 - ref5.ma60).toFixed(2)
     : 0;
 
-  // Count consecutive trading days above both (20MA & 60MA) or below both (20MA & 60MA)
   let aboveBothDays = 0;
   let belowBothDays = 0;
   for (let i = n - 1; i >= 0; i--) {
@@ -365,9 +903,9 @@ function evaluateIndexTrafficLight(name, bars) {
     lightLabel = '🔴 紅燈（空頭）';
     streakText = `連 ${belowBothDays} 日跌破 20/60MA 之下`;
   } else if (aboveBothDays > 0 && aboveBothDays < 3) {
-    streakText = `站上雙均線第 ${aboveBothDays}/3 日（防誤判觀察中）`;
+    streakText = `防誤判觀察中（站上雙均線第 ${aboveBothDays}/3 日）`;
   } else if (belowBothDays > 0 && belowBothDays < 3) {
-    streakText = `跌破雙均線第 ${belowBothDays}/3 日（防誤判觀察中）`;
+    streakText = `防誤判觀察中（跌破雙均線第 ${belowBothDays}/3 日）`;
   } else if (aboveBothDays >= 3 && ma60Slope <= 0) {
     streakText = `連 ${aboveBothDays} 日站上雙均線，惟 60MA 斜率尚未翻正`;
   } else if (belowBothDays >= 3 && ma60Slope >= 0) {
@@ -391,7 +929,7 @@ function evaluateIndexTrafficLight(name, bars) {
   };
 }
 
-// Fetch TPEx Official OTC Index (櫃買指數) daily K across last 5 months (~100 trading days)
+// Fetch TPEx Official OTC Index (櫃買指數) daily K across last 6 months (~120 trading days)
 async function fetchOtcIndexBars(forceRefresh = false) {
   const now = new Date();
   const curYM = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
@@ -415,7 +953,7 @@ async function fetchOtcIndexBars(forceRefresh = false) {
       const rows = json?.tables?.[0]?.data;
       if (Array.isArray(rows) && rows.length > 0) {
         const parsed = rows.map(r => {
-          const iso = String(r[0] || '').trim().replace(/\//g, '-');
+          const iso = parseRocOrIsoDate(r[0]) || String(r[0] || '').trim().replace(/\//g, '-');
           const close = parseNum(r[4]);
           return (iso && close !== null) ? { date: iso, close: +close.toFixed(2) } : null;
         }).filter(Boolean);
@@ -431,15 +969,13 @@ async function fetchOtcIndexBars(forceRefresh = false) {
     for (const item of arr) byDate.set(item.date, item);
   }
 
-  // Also check TPEx OpenAPI current-month index to guarantee latest day is included
   try {
     const latestOpen = await fetchJson('https://www.tpex.org.tw/openapi/v1/tpex_index', 7000);
     if (Array.isArray(latestOpen)) {
       for (const r of latestOpen) {
-        const dStr = String(r.Date || '').trim();
+        const iso = parseRocOrIsoDate(r.Date);
         const cVal = parseNum(r.Close);
-        if (dStr.length === 8 && cVal !== null) {
-          const iso = `${dStr.slice(0, 4)}-${dStr.slice(4, 6)}-${dStr.slice(6, 8)}`;
+        if (iso && cVal !== null) {
           byDate.set(iso, { date: iso, close: +cVal.toFixed(2) });
         }
       }
@@ -449,21 +985,21 @@ async function fetchOtcIndexBars(forceRefresh = false) {
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
-// Fetch Dual Market Traffic Lights: 台灣加權指數 (^TWII) + 櫃買指數 (OTC) + 拉積盤警戒
+// Fetch Dual Market Traffic Lights: 台灣加權指數 (^TWII) + 櫃買指數 (OTC) + 拉積盤警戒 + 隔夜美股三大指標
 export async function fetchMarketWeather(forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `market_weather_v2_${todayCompact}`;
+  const cacheKey = `market_weather_v3_${todayCompact}`;
   if (!forceRefresh) {
-    const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
+    const cached = await readJsonCache(cacheKey, 30 * 60 * 1000);
     if (cached) return cached;
   }
 
-  const [taiexBars, otcBars] = await Promise.all([
+  const [taiexBars, otcBars, usOvernight] = await Promise.all([
     (async () => {
       const symbols = ['%5ETWII', '0050.TW'];
       for (const sym of symbols) {
         try {
-          const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${sym}?range=9mo&interval=1d`, 9000);
+          const json = await fetchYahooJson(`/v8/finance/chart/${sym}?range=9mo&interval=1d`, 9000);
           const r = json?.chart?.result?.[0];
           if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 25) {
             const ts = r.timestamp;
@@ -488,16 +1024,16 @@ export async function fetchMarketWeather(forceRefresh = false) {
       }
       return [];
     })(),
-    fetchOtcIndexBars(forceRefresh)
+    fetchOtcIndexBars(forceRefresh),
+    fetchUsOvernightSnapshot(forceRefresh)
   ]);
 
   const taiex = evaluateIndexTrafficLight('台灣加權指數', taiexBars);
   const otc = evaluateIndexTrafficLight('櫃買指數 (OTC)', otcBars);
 
-  // 防拉積盤提示：加權為綠燈 但 櫃買為黃燈或紅燈
   const tsmcPullAlert = taiex.light === 'green' && (otc.light === 'yellow' || otc.light === 'red');
   const tsmcPullText = tsmcPullAlert
-    ? '⚠️ 拉積盤警戒：中小型股建議縮減部位（加權綠燈但櫃買偏弱，資金僅集中大型權值股）'
+    ? '⚠️ 拉積盤警戒：中小型股建議縮減部位'
     : '';
 
   let status = 'cloudy';
@@ -520,7 +1056,7 @@ export async function fetchMarketWeather(forceRefresh = false) {
   } else if (tsmcPullAlert) {
     status = 'cloudy';
     icon = '⚠️';
-    headline = `⚠️ 拉積盤警戒：加權 🟢綠燈 但 櫃買 ${otc.lightLabel}（中小型股建議縮減部位）`;
+    headline = `⚠️ 拉積盤警戒：中小型股建議縮減部位（加權 🟢綠燈 但 櫃買 ${otc.lightLabel}）`;
   }
 
   const weather = {
@@ -532,7 +1068,7 @@ export async function fetchMarketWeather(forceRefresh = false) {
     tsmcPullText,
     taiex,
     otc,
-    // Backward-compatible top-level aliases for TAIEX
+    usOvernight,
     lastDate: taiex.lastDate || otc.lastDate,
     close: taiex.close,
     change: taiex.change,
@@ -544,68 +1080,13 @@ export async function fetchMarketWeather(forceRefresh = false) {
   return weather;
 }
 
-// Fetch 1-year (~240 trading days, exceeding 150~200d warmup) daily K-line using Dividend/Split-Adjusted Prices (還原權息價 adjclose)
-export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefresh = false, opts = {}) {
+/**
+ * 計算共用 K 線技術指標（均線、台灣三竹 1/3 遞迴 KD、MACD、前低停損、R1/R2/S1/S2 結構支撐壓力與費波那契）
+ */
+export function computeIndicatorsOnBars(bars, code, isTaiwan = true, opts = {}) {
   const volBreakoutMult = Number(opts.volBreakoutMult) > 0 ? Number(opts.volBreakoutMult) : 1.2;
   const volClimaxMult = Number(opts.volClimaxMult) > 0 ? Number(opts.volClimaxMult) : 3.0;
-  const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `kline_v5_adj1y_${code}_${todayCompact}`;
-  if (!forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
-    const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
-    if (cached) return cached;
-  }
 
-  const suffixes = market === 'TPEX' ? ['.TWO', '.TW'] : ['.TW', '.TWO'];
-  let result = null;
-  for (const sfx of suffixes) {
-    try {
-      const json = await fetchJson(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(code + sfx)}?range=1y&interval=1d`, 9000);
-      const r = json?.chart?.result?.[0];
-      if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 5) {
-        result = r;
-        break;
-      }
-    } catch {}
-  }
-
-  if (!result) return null;
-
-  const ts = result.timestamp || [];
-  const q = result.indicators?.quote?.[0] || {};
-  const adjArr = result.indicators?.adjclose?.[0]?.adjclose || [];
-  const bars = [];
-  let adjustedApplied = false;
-
-  for (let i = 0; i < ts.length; i++) {
-    const rawO = q.open?.[i], rawH = q.high?.[i], rawL = q.low?.[i], rawC = q.close?.[i], v = q.volume?.[i];
-    if (rawO == null || rawH == null || rawL == null || rawC == null || !Number.isFinite(rawC) || rawC <= 0) continue;
-
-    // Yahoo Finance 盤後 adjclose 空值防呆：若最新 K 棒（或任一 K 棒）adjclose 為 null / undefined / <= 0 / NaN，自動將還原係數設為 1
-    const rawAdj = adjArr[i];
-    let adjFactor = 1;
-    if (rawAdj !== null && rawAdj !== undefined && Number.isFinite(Number(rawAdj)) && Number(rawAdj) > 0) {
-      adjFactor = Number(rawAdj) / rawC;
-    }
-    if (!Number.isFinite(adjFactor) || adjFactor <= 0) {
-      adjFactor = 1;
-    }
-    if (Math.abs(adjFactor - 1) > 0.0005) adjustedApplied = true;
-
-    const dt = new Date(ts[i] * 1000);
-    bars.push({
-      date: formatYMD(dt).iso,
-      open: +(rawO * adjFactor).toFixed(2),
-      high: +(rawH * adjFactor).toFixed(2),
-      low: +(rawL * adjFactor).toFixed(2),
-      close: +(rawC * adjFactor).toFixed(2),
-      rawClose: +rawC.toFixed(2),
-      volumeLots: Math.round((v || 0) / 1000) // Convert shares to 台股「張」
-    });
-  }
-
-  if (bars.length < 5) return null;
-
-  // Compute MA5, MA10, MA20, MA60, MV5 (5日均量), Taiwan 1/3 Recursive KD(9,3,3), and MACD(12,26,9)
   let prevK = 50;
   let prevD = 50;
   let ema12 = bars[0].close;
@@ -624,7 +1105,6 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     bars[i].ma20 = avgClose(20);
     bars[i].ma60 = avgClose(60);
 
-    // 5日均量 MV5（單位：張 = 股 / 1000）
     if (i >= 4) {
       let vs = 0;
       for (let j = i - 4; j <= i; j++) vs += bars[j].volumeLots;
@@ -635,7 +1115,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
       bars[i].mv5 = Math.round(vs / (i + 1));
     }
 
-    // 台股券商（三竹系統）標準 1/3 遞迴 9 日 KD 公式（初始值 K=50, D=50）
+    // 台灣三竹標準 1/3 遞迴 9 日 KD 公式（初始值 K=50, D=50）
     const lookStart = Math.max(0, i - 8);
     let high9 = -Infinity;
     let low9 = Infinity;
@@ -678,12 +1158,9 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     sum5dVolLots += bars[i].volumeLots;
   }
 
-  // 【模組 2-4：KD ＋ MACD 動能共振邏輯】
-  // MACD 多頭動能：DIF > MACD (即 OSC > 0)，或 OSC 負值連續縮腳 (osc < 0 && osc > prev.osc && prev.osc > prev2.osc)
   const macdOscShrinkingNeg = last.osc < 0 && last.osc > prev.osc && prev.osc > prev2.osc;
   const macdBullMomentum = (last.dif > last.macd) || (last.osc > 0) || macdOscShrinkingNeg;
 
-  // KD 低檔（K < 50 或前日 K < 50 剛越過 50）黃金交叉或向上發散
   const kdGoldenCross = last.k >= last.d && prev.k < prev.d;
   const kdDivergingUp = last.k > last.d && last.k > prev.k && (last.k - last.d) >= (prev.k - prev.d) - 0.1;
   const kdInLowZone = last.k < 50 || prev.k < 50;
@@ -724,14 +1201,18 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   const mv5 = last.mv5 || last.volumeLots || 0;
   const volRatio = mv5 > 0 ? +(last.volumeLots / mv5).toFixed(2) : 1;
 
-  // 【模組 2-3：起漲線斜率方向（強制今日均線 > 5 個交易日前均線）】
   const ma20Ref5 = bars[bars.length - 6]?.ma20 ?? null;
   const ma20SlopeDiff = (ma20 !== null && ma20Ref5 !== null) ? +(ma20 - ma20Ref5).toFixed(2) : 0;
   const ma20Slope = (ma20 && ma20Ref5) ? +(((ma20 - ma20Ref5) / ma20Ref5) * 100).toFixed(2) : 0;
   const ma20Rising = ma20SlopeDiff > 0;
 
-  // 【模組 2-6：成交量與流動性濾網（MV5 > 500張、1.2x 起漲量、3.0x 爆量出貨排除與低檔爆量警示）】
+  // 【規格 5：零股流動性分級警示（維持 MV5 > 500 張門檻；500 <= MV5 < 2000 亮偏低警示）】
   const liquidityPass = mv5 > 500;
+  const oddLotLowLiquidity = mv5 >= 500 && mv5 < 2000;
+  const oddLotLiquidityWarning = oddLotLowLiquidity
+    ? `⚠️ 零股流動性偏低（5日均量 ${mv5} 張），盤中零股慎防價差與滑價`
+    : '';
+
   const isRedOrUp = (last.close >= last.open) || (last.close > prev.close);
   const volBreakoutPass = last.volumeLots > mv5 * volBreakoutMult && isRedOrUp;
   const isVolumeClimax = mv5 > 0 && last.volumeLots > mv5 * volClimaxMult;
@@ -758,7 +1239,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     }
   }
 
-  // 【功能 B：前波低點自動停損計算（過去 20 個交易日最低價 * 0.985）】
+  // 前波 20 日低點停損（並產出投資先生合法 Tick 價格）
   const recent20Bars = bars.slice(-20);
   let swingLow20 = last.low;
   let swingLow20Date = last.date;
@@ -768,11 +1249,15 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
       swingLow20Date = b.date;
     }
   }
-  const swingStopLoss = +(swingLow20 * 0.985).toFixed(2);
+  const rawSwingStop = +(swingLow20 * 0.985).toFixed(2);
+  const swingStopLoss = isTaiwan ? roundToTaiwanTick(rawSwingStop, 'floor') : rawSwingStop;
+  const yuantaOrder = isTaiwan ? computeYuantaOrderPrices(last.close, rawSwingStop) : null;
   const stopRiskPct = last.close > 0 ? +(((last.close - swingStopLoss) / last.close) * 100).toFixed(2) : 0;
   const stopRiskHigh = stopRiskPct > 8;
 
-  // Classify 20MA Swing Signal (一條月線波段買賣點，停損採用前波20日低點 * 0.985)
+  // 【規格 2：結構壓力區 R1/R2、支撐區 S1/S2、防撞天花板警示 (<3%) 與費波那契參考價】
+  const structure = computeStructureLevels(bars, last.close, isTaiwan);
+
   let signalType = 'unknown';
   let signalLabel = '資料不足';
   let signalAdvice = '上市時間較短，尚無完整 20 日均線。';
@@ -791,7 +1276,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
       signalAdvice = `股價(${last.close})未站上月線(${ma20}，乖離 ${bias20}%)，上方有套牢賣壓。新手鐵則「線下不接刀」，若已持有且跌破前低停損(${swingStopLoss})務必出場。`;
     } else if (!ma20Rising) {
       signalType = 'flat_ma';
-      signalLabel = '🟡 月線下彎反彈（防假突破）';
+      signalLabel = '🟡 均線下彎（防假反彈）';
       signalAdvice = `雖然收盤(${last.close})在月線(${ma20})之上，但月線斜率尚未翻正（較5日前 ${ma20SlopeDiff}），屬於空頭反彈撞均線，須等月線翻揚再進場！`;
     } else if (bias20 > 10) {
       signalType = 'overheated';
@@ -812,7 +1297,6 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     }
   }
 
-  // Classify 60MA Mid-Term Signal (強制要求 60MA 斜率向上 > 0 且收盤站穩 60MA 之上)
   const ma60 = last.ma60;
   const bias60 = ma60 ? +(((last.close - ma60) / ma60) * 100).toFixed(2) : null;
   const ma60Ref5 = bars[bars.length - 6]?.ma60 ?? null;
@@ -826,10 +1310,11 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
   let midStopLoss = swingStopLoss;
 
   if (ma60 !== null) {
-    const rawMidStop = +(ma60 * 0.975).toFixed(2);
-    midStopLoss = last.close > ma60
-      ? Math.min(swingStopLoss, Math.max(rawMidStop, +(last.close * 0.90).toFixed(2)))
+    const rawMidStop = ma60 * 0.975;
+    const chosenMidStop = last.close > ma60
+      ? Math.min(swingStopLoss, Math.max(rawMidStop, last.close * 0.90))
       : swingStopLoss;
+    midStopLoss = isTaiwan ? roundToTaiwanTick(chosenMidStop, 'floor') : +chosenMidStop.toFixed(2);
 
     const crossed60Recently = (prev.ma60 && prev.close <= prev.ma60 * 1.008) || (prev2.ma60 && prev2.close < prev2.ma60);
     const pullbackTo20InMidBull = ma60Rising && bias60 <= 13 && ma20 !== null && last.close > ma20 && ma20Rising && bias20 !== null && bias20 <= 4.0;
@@ -865,7 +1350,7 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     }
   }
 
-  const payload = {
+  return {
     code,
     lastDate: last.date,
     close: last.close,
@@ -878,6 +1363,8 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     volumeLots: last.volumeLots,
     mv5,
     liquidityPass,
+    oddLotLowLiquidity,
+    oddLotLiquidityWarning,
     volBreakoutPass,
     isVolumeClimax,
     climaxExcluded,
@@ -891,9 +1378,12 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     ma60: last.ma60,
     kdK: last.k,
     kdD: last.d,
+    prevKdK: prev.k,
+    prevKdD: prev.d,
     macdDif: last.dif,
     macdDea: last.macd,
     macdOsc: last.osc,
+    prevMacdOsc: prev.osc,
     macdBullMomentum,
     kdLowTurnUp,
     kdMacdResonance,
@@ -915,37 +1405,221 @@ export async function fetchStockKlineAndSignal(code, market = 'TWSE', forceRefre
     swingLow20,
     swingLow20Date,
     swingStopLoss,
+    rawSwingStop,
+    yuantaOrder,
     stopRiskPct,
     stopRiskHigh,
-    isAdjusted: true,
-    adjustedApplied,
+    structure,
     midSignalType,
     midSignalLabel,
     midSignalAdvice,
     midStopLoss,
-    bars: bars.slice(-90) // Last 90 trading days (~4.5 months, dividend/split-adjusted)
+    bars: bars.slice(-90)
+  };
+}
+
+// Fetch 1-year (~240 trading days) daily K-line using Dividend/Split-Adjusted Prices (還原權息價 adjclose) & dynamic .TW / .TWO routing
+export async function fetchStockKlineAndSignal(code, market = '', forceRefresh = false, opts = {}) {
+  const volBreakoutMult = Number(opts.volBreakoutMult) > 0 ? Number(opts.volBreakoutMult) : 1.2;
+  const volClimaxMult = Number(opts.volClimaxMult) > 0 ? Number(opts.volClimaxMult) : 3.0;
+  const todayCompact = formatYMD(new Date()).compact;
+  const cacheKey = `kline_v6_adj1y_${code}_${todayCompact}`;
+  if (!forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
+    const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
+    if (cached) return cached;
+  }
+
+  await ensureMarketMap(false);
+  const routing = getMarketRouting(code, market);
+  let result = null;
+  let usedYahooSymbol = '';
+
+  for (const sfx of routing.suffixes) {
+    try {
+      const sym = `${code}${sfx}`;
+      const json = await fetchYahooJson(`/v8/finance/chart/${encodeURIComponent(sym)}?range=1y&interval=1d`, 9000);
+      const r = json?.chart?.result?.[0];
+      if (r && Array.isArray(r.timestamp) && r.timestamp.length >= 5) {
+        result = r;
+        usedYahooSymbol = sym;
+        break;
+      }
+    } catch {}
+  }
+
+  if (!result) return null;
+
+  const ts = result.timestamp || [];
+  const q = result.indicators?.quote?.[0] || {};
+  const adjArr = result.indicators?.adjclose?.[0]?.adjclose || [];
+  const bars = [];
+  let adjustedApplied = false;
+
+  for (let i = 0; i < ts.length; i++) {
+    const rawO = q.open?.[i], rawH = q.high?.[i], rawL = q.low?.[i], rawC = q.close?.[i], v = q.volume?.[i];
+    if (rawO == null || rawH == null || rawL == null || rawC == null || !Number.isFinite(rawC) || rawC <= 0) continue;
+
+    // Yahoo Finance 盤後 adjclose 空值防呆：若為 null / undefined / <= 0 / NaN，自動將還原係數退回 1
+    const rawAdj = adjArr[i];
+    let adjFactor = 1;
+    if (rawAdj !== null && rawAdj !== undefined && Number.isFinite(Number(rawAdj)) && Number(rawAdj) > 0) {
+      adjFactor = Number(rawAdj) / rawC;
+    }
+    if (!Number.isFinite(adjFactor) || adjFactor <= 0) {
+      adjFactor = 1;
+    }
+    if (Math.abs(adjFactor - 1) > 0.0005) adjustedApplied = true;
+
+    const dt = new Date(ts[i] * 1000);
+    bars.push({
+      date: formatYMD(dt).iso,
+      open: +(rawO * adjFactor).toFixed(2),
+      high: +(rawH * adjFactor).toFixed(2),
+      low: +(rawL * adjFactor).toFixed(2),
+      close: +(rawC * adjFactor).toFixed(2),
+      rawClose: +rawC.toFixed(2),
+      volumeLots: Math.round((v || 0) / 1000) // 台股統一除以 1,000 為「張」
+    });
+  }
+
+  if (bars.length < 5) return null;
+
+  const computed = computeIndicatorsOnBars(bars, code, true, { volBreakoutMult, volClimaxMult });
+  const payload = {
+    ...computed,
+    yahooSymbol: usedYahooSymbol,
+    isAdjusted: true,
+    adjustedApplied
   };
 
-  if (!forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
-    await writeJsonCache(cacheKey, payload);
-  } else if (forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
+  if (volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
     await writeJsonCache(cacheKey, payload);
   }
   return payload;
 }
 
-// Concurrency helper
-async function mapConcurrent(items, limit, fn) {
-  const results = new Array(items.length);
-  let idx = 0;
-  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (idx < items.length) {
-      const cur = idx++;
-      results[cur] = await fn(items[cur], cur);
+/**
+ * 抓取美股日 K 線與支撐壓力／技術指標（供時事新聞趨勢專區使用）
+ */
+export async function fetchUsStockKline(symbol, forceRefresh = false) {
+  const sym = String(symbol || '').trim().toUpperCase();
+  const todayCompact = formatYMD(new Date()).compact;
+  const cacheKey = `us_kline_v1_${sym}_${todayCompact}`;
+  if (!forceRefresh) {
+    const cached = await readJsonCache(cacheKey, 2 * 3600 * 1000);
+    if (cached) return cached;
+  }
+
+  try {
+    const json = await fetchYahooJson(`/v8/finance/chart/${encodeURIComponent(sym)}?range=1y&interval=1d`, 9000);
+    const r = json?.chart?.result?.[0];
+    if (!r || !Array.isArray(r.timestamp) || r.timestamp.length < 5) return null;
+
+    const ts = r.timestamp;
+    const q = r.indicators?.quote?.[0] || {};
+    const adjArr = r.indicators?.adjclose?.[0]?.adjclose || [];
+    const bars = [];
+
+    for (let i = 0; i < ts.length; i++) {
+      const rawO = q.open?.[i], rawH = q.high?.[i], rawL = q.low?.[i], rawC = q.close?.[i], v = q.volume?.[i];
+      if (rawO == null || rawH == null || rawL == null || rawC == null || !Number.isFinite(rawC) || rawC <= 0) continue;
+      const rawAdj = adjArr[i];
+      let adjFactor = 1;
+      if (rawAdj !== null && rawAdj !== undefined && Number.isFinite(Number(rawAdj)) && Number(rawAdj) > 0) {
+        adjFactor = Number(rawAdj) / rawC;
+      }
+      if (!Number.isFinite(adjFactor) || adjFactor <= 0) adjFactor = 1;
+
+      bars.push({
+        date: new Date(ts[i] * 1000).toISOString().slice(0, 10),
+        open: +(rawO * adjFactor).toFixed(2),
+        high: +(rawH * adjFactor).toFixed(2),
+        low: +(rawL * adjFactor).toFixed(2),
+        close: +(rawC * adjFactor).toFixed(2),
+        rawClose: +rawC.toFixed(2),
+        volumeLots: Math.round((v || 0) / 1000)
+      });
     }
-  });
-  await Promise.all(workers);
-  return results;
+    if (bars.length < 5) return null;
+
+    const computed = computeIndicatorsOnBars(bars, sym, false);
+    const payload = {
+      ...computed,
+      yahooSymbol: sym,
+      isAdjusted: true
+    };
+    await writeJsonCache(cacheKey, payload);
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 【規格 6】僅針對雲端資料庫已登記持股抓取輕量即時報價（依 marketMap 自動路由 .TW / .TWO，休市日防誤報）
+ */
+export async function fetchIntradayQuotesForHoldings(positions = []) {
+  await ensureMarketMap(false);
+  const uniqueCodes = [...new Set(positions.map(p => String(p.code || '').trim().toUpperCase()).filter(Boolean))];
+  const quotesMap = new Map();
+  const todayTaipei = getTaipeiNow().date;
+
+  await mapYahooBatched(uniqueCodes, async (code) => {
+    const routing = getMarketRouting(code);
+    for (const sfx of routing.suffixes) {
+      const sym = `${code}${sfx}`;
+      try {
+        const json = await fetchYahooJson(`/v8/finance/chart/${encodeURIComponent(sym)}?range=2d&interval=5m`, 8500);
+        const r = json?.chart?.result?.[0];
+        const meta = r?.meta;
+        if (!meta || !meta.regularMarketPrice) continue;
+
+        const price = +Number(meta.regularMarketPrice).toFixed(2);
+        const mktTimeUnix = Number(meta.regularMarketTime) || 0;
+        const mktTw = mktTimeUnix > 0 ? getTaipeiNow(new Date(mktTimeUnix * 1000)) : getTaipeiNow();
+
+        // 計算當日累計成交量（股）驗證是否為真實開市交易日
+        let todayVolShares = Number(meta.regularMarketVolume) || 0;
+        if (!todayVolShares && Array.isArray(r.timestamp)) {
+          const vols = r.indicators?.quote?.[0]?.volume || [];
+          for (let i = 0; i < r.timestamp.length; i++) {
+            const barTw = getTaipeiNow(new Date(r.timestamp[i] * 1000));
+            if (barTw.date === mktTw.date) {
+              todayVolShares += Number(vols[i]) || 0;
+            }
+          }
+        }
+
+        // 抓取當日盤中最高價以同步更新波段最高價 highestPrice
+        let dayHigh = Number(meta.regularMarketDayHigh) || price;
+        if (Array.isArray(r.timestamp)) {
+          const highs = r.indicators?.quote?.[0]?.high || [];
+          for (let i = 0; i < r.timestamp.length; i++) {
+            const barTw = getTaipeiNow(new Date(r.timestamp[i] * 1000));
+            if (barTw.date === mktTw.date && Number(highs[i]) > dayHigh) {
+              dayHigh = +Number(highs[i]).toFixed(2);
+            }
+          }
+        }
+
+        quotesMap.set(code, {
+          code,
+          yahooSymbol: sym,
+          market: routing.market,
+          price,
+          dayHigh,
+          volumeShares: todayVolShares,
+          volumeLots: Math.round(todayVolShares / 1000),
+          quoteDateTaipei: mktTw.date,
+          quoteTimeTaipei: `${mktTw.date} ${mktTw.time}`,
+          isTradingToday: mktTw.date === todayTaipei && todayVolShares > 0
+        });
+        break;
+      } catch {}
+    }
+  }, { concurrency: 4, batchDelayMs: 350 });
+
+  return quotesMap;
 }
 
 // Memory state for fast API responses
@@ -953,11 +1627,9 @@ let universeCache = null;
 let lastBuildTime = 0;
 
 export async function getWatchlist(forceFresh = false) {
-  if (isCloudMemoryConfigured()) {
-    const cloud = await readCloudMemory(forceFresh);
-    if (cloud && Array.isArray(cloud.watchlist)) {
-      return cloud.watchlist;
-    }
+  const cloud = await readCloudMemory(forceFresh);
+  if (cloud && Array.isArray(cloud.watchlist)) {
+    return cloud.watchlist;
   }
   try {
     const raw = await fs.readFile(WATCHLIST_FILE, 'utf8');
@@ -970,20 +1642,27 @@ export async function getWatchlist(forceFresh = false) {
 
 export async function saveWatchlist(list) {
   await ensureDirs();
-  const unique = [...new Set(list.map(x => String(x).trim()).filter(Boolean))];
+  const unique = [...new Set(list.map(x => String(x).trim().toUpperCase()).filter(Boolean))];
   await fs.writeFile(WATCHLIST_FILE, JSON.stringify(unique, null, 2), 'utf8');
-  if (isCloudMemoryConfigured()) {
-    await writeCloudMemory({ watchlist: unique });
-  }
+  await writeCloudMemory({ watchlist: unique });
   return unique;
 }
 
 export async function getPositions(forceFresh = false) {
-  if (isCloudMemoryConfigured()) {
-    const cloud = await readCloudMemory(forceFresh);
-    if (cloud && Array.isArray(cloud.positions)) {
-      return cloud.positions;
-    }
+  const cloud = await readCloudMemory(forceFresh);
+  if (cloud && Array.isArray(cloud.positions) && cloud.positions.length > 0) {
+    return cloud.positions;
+  }
+  if (cloud && Array.isArray(cloud.positions)) {
+    // Cloud state initialized (may legitimately be empty after closing positions)
+    try {
+      const raw = await fs.readFile(POSITIONS_FILE, 'utf8');
+      const localArr = JSON.parse(raw);
+      if (cloud.positions.length === 0 && Array.isArray(localArr) && localArr.length > 0 && !cloud.updatedAt) {
+        return localArr;
+      }
+    } catch {}
+    return cloud.positions;
   }
   try {
     const raw = await fs.readFile(POSITIONS_FILE, 'utf8');
@@ -996,16 +1675,125 @@ export async function getPositions(forceFresh = false) {
 
 export async function savePositions(list) {
   await ensureDirs();
-  const clean = Array.isArray(list) ? list : [];
+  const clean = Array.isArray(list) ? list.map(p => {
+    const sec = p.sector || resolveStockSector(p.code).primary;
+    const hi = Math.max(Number(p.buyPrice) || 0, Number(p.highestPrice) || 0, Number(p.peakPrice) || 0);
+    return {
+      ...p,
+      code: String(p.code || '').trim().toUpperCase(),
+      sector: sec,
+      highestPrice: hi,
+      peakPrice: hi,
+      lastAlertRecord: {
+        stopLoss: p.lastAlertRecord?.stopLoss || '',
+        takeProfit: p.lastAlertRecord?.takeProfit || '',
+        trailingStop: p.lastAlertRecord?.trailingStop || '',
+        breakMA20: p.lastAlertRecord?.breakMA20 || ''
+      }
+    };
+  }) : [];
   await fs.writeFile(POSITIONS_FILE, JSON.stringify(clean, null, 2), 'utf8');
-  if (isCloudMemoryConfigured()) {
-    await writeCloudMemory({ positions: clean });
-  }
-  return clean;
+  const savedCloud = await writeCloudMemory({ positions: clean });
+  return savedCloud?.positions || clean;
 }
 
-// Enrich a stock with Whale Lock Ratio (投信包場比例 %) and Dual-Engine Power Green flag
-function enrichStockStrategyMetrics(s) {
+/**
+ * 【規格 8】平倉交易紀錄（區分實戰／模擬）與連虧熔斷統計
+ */
+export async function getClosedTrades(forceFresh = false) {
+  const cloud = await readCloudMemory(forceFresh);
+  if (cloud && Array.isArray(cloud.closedTrades)) {
+    return cloud.closedTrades;
+  }
+  try {
+    const raw = await fs.readFile(CLOSED_TRADES_FILE, 'utf8');
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveClosedTrades(list) {
+  await ensureDirs();
+  const clean = Array.isArray(list) ? list.slice(0, 300) : [];
+  await fs.writeFile(CLOSED_TRADES_FILE, JSON.stringify(clean, null, 2), 'utf8');
+  const savedCloud = await writeCloudMemory({ closedTrades: clean });
+  return savedCloud?.closedTrades || clean;
+}
+
+export function evaluateCircuitBreaker(closedTrades = [], singleBudget = 20000, monthlyLossRatio = 0.2) {
+  const twYm = getTaipeiNow().ym;
+  const realTrades = (Array.isArray(closedTrades) ? closedTrades : []).filter(t => t && t.isSim === false);
+
+  // 最近連續虧損筆數（僅計入 [實戰持股]）
+  let realLossStreak = 0;
+  for (const t of realTrades) {
+    if (Number(t.netPnl) < 0) realLossStreak++;
+    else break;
+  }
+
+  // 當月實戰累計損益
+  let monthRealPnl = 0;
+  let monthRealCount = 0;
+  let monthSimPnl = 0;
+  for (const t of (Array.isArray(closedTrades) ? closedTrades : [])) {
+    const closeYm = String(t?.closeDate || '').slice(0, 7);
+    if (closeYm === twYm) {
+      if (t.isSim === false) {
+        monthRealPnl += Number(t.netPnl) || 0;
+        monthRealCount++;
+      } else {
+        monthSimPnl += Number(t.netPnl) || 0;
+      }
+    }
+  }
+
+  const effBudget = Number(singleBudget) > 0 ? Number(singleBudget) : 20000;
+  const ratio = Number(monthlyLossRatio) > 0 ? Number(monthlyLossRatio) : 0.2;
+  const monthlyLossLimit = Math.round(effBudget * ratio);
+
+  const streakTriggered = realLossStreak >= 3;
+  const monthLimitTriggered = monthRealPnl <= -monthlyLossLimit && monthlyLossLimit > 0;
+  const triggered = streakTriggered || monthLimitTriggered;
+
+  return {
+    triggered,
+    streakTriggered,
+    monthLimitTriggered,
+    realLossStreak,
+    monthRealPnl: Math.round(monthRealPnl),
+    monthRealCount,
+    monthSimPnl: Math.round(monthSimPnl),
+    monthlyLossLimit,
+    currentYm: twYm,
+    bannerText: triggered
+      ? `🚨 觸發連虧熔斷保護（實戰已連虧 ${realLossStreak} 筆／本月累計損益 ${monthRealPnl >= 0 ? '+' : ''}${Math.round(monthRealPnl).toLocaleString('zh-TW')} 元）：強烈建議強制冷靜停手 3–5 個交易日或將預算砍半，禁止報復性加碼！`
+      : ''
+  };
+}
+
+// Enrich a stock with Sector tags, Whale Lock Ratio, Undercut Reversal, Disposal/Ex-Dividend Guards & Power Green flags
+function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}) {
+  const sectorInfo = resolveStockSector(s.code, s.industry, s.market);
+  s.sector = sectorInfo.primary;
+  s.secondarySectors = sectorInfo.secondary;
+  s.allSectors = sectorInfo.allSectors;
+  s.isCustomSector = sectorInfo.isCustom;
+
+  const rest = restrictedMap?.[s.code] || null;
+  s.isRestricted = Boolean(rest);
+  s.restrictedInfo = rest;
+  s.restrictedWarning = rest
+    ? '🚫 處置股／全額交割（需預收款券圈存、流動性差，預約單易退單）'
+    : '';
+
+  const exDiv = exDivMap?.[s.code] || null;
+  s.upcomingExDividend = exDiv;
+  s.exDividendWarning = exDiv
+    ? `⚠️ 即將除權息（${exDiv.date}），留意除息跳空並手動調整條件單停損價`
+    : '';
+
   const k = s.kline;
   if (!k) return s;
 
@@ -1032,15 +1820,13 @@ function enrichStockStrategyMetrics(s) {
   }
 
   const isETF = /^00/.test(s.code);
-  // Derive official Trailing 4-Quarter EPS from official TWSE/TPEx PE (close / PE)
   if (!isETF && s.pe !== null && s.pe > 0 && k.close > 0) {
     s.trailing4QEps = +(k.close / s.pe).toFixed(2);
   } else {
     s.trailing4QEps = null;
   }
 
-  // 【功能 C：破底翻＋法人轉買（先判定，以便放寬均線位階至 >= 20MA * 0.97）】
-  // 近 3 個交易日內任一天：盤中最低價 < 過去 20 日最低價（該日前 20 日），且當日收盤價 > 該前低，且當日外資或投信買超
+  // 破底翻＋法人轉買（放寬至 >= 20MA * 0.97）
   s.undercutReversal = false;
   s.undercutInfo = null;
   const bars = k.bars || [];
@@ -1073,13 +1859,13 @@ function enrichStockStrategyMetrics(s) {
     }
   }
 
-  // 放寬「⚡ 破底翻+法人買」均線位階限制：只要收盤價 >= 20MA * 0.97（且未乖離過熱 >10%、無爆量出貨），即允許通過篩選！
   const undercutNear20MA = Boolean(
     s.undercutReversal &&
     k.ma20 !== null &&
     k.close >= +(k.ma20 * 0.97).toFixed(2) &&
     (k.bias20 === null || k.bias20 <= 10) &&
-    !k.climaxExcluded
+    !k.climaxExcluded &&
+    !s.isRestricted
   );
   s.undercutEntryPass = undercutNear20MA;
 
@@ -1093,14 +1879,13 @@ function enrichStockStrategyMetrics(s) {
   const gate1Pass = (s.trustStreak >= 2 || s.foreignStreak >= 2)
     || (undercutNear20MA && (s.trustTodayLots > 0 || s.foreignTodayLots > 0 || s.trustStreak >= 1 || s.foreignStreak >= 1));
   const gate2Pass = isETF || s.fundamentalPass;
-  const gate3Buy = (sig === 'buy_a' || sig === 'buy_b' || sig === 'undercut_buy' || undercutNear20MA) && k.liquidityPass && !k.climaxExcluded;
+  const gate3Buy = !s.isRestricted && (sig === 'buy_a' || sig === 'buy_b' || sig === 'undercut_buy' || undercutNear20MA) && k.liquidityPass && !k.climaxExcluded;
   s.all3GatesPass = gate1Pass && gate2Pass && gate3Buy;
   s.powerGreen = s.all3GatesPass && (k.kdMacdResonance || k.engineStatus === 'ignited' || undercutNear20MA) && !k.stopRiskHigh;
 
-  // Mid-Term (2~6 months, 60MA Rising + Fundamental Growth + MACD Medium Trend) metrics
   const midSig = k.midSignalType;
-  const undercutNear60MA = Boolean(s.undercutReversal && k.ma60 !== null && k.close >= +(k.ma60 * 0.97).toFixed(2) && !k.climaxExcluded);
-  const midBuy = ((midSig === 'buy_a' || midSig === 'buy_b') || undercutNear60MA) && k.liquidityPass && !k.climaxExcluded;
+  const undercutNear60MA = Boolean(s.undercutReversal && k.ma60 !== null && k.close >= +(k.ma60 * 0.97).toFixed(2) && !k.climaxExcluded && !s.isRestricted);
+  const midBuy = !s.isRestricted && ((midSig === 'buy_a' || midSig === 'buy_b') || undercutNear60MA) && k.liquidityPass && !k.climaxExcluded;
   const strongGrowth = isETF
     || (s.revYoY !== null && s.revYoY >= 12)
     || (s.pe !== null && s.pe > 0 && s.pe <= 25 && (s.revYoY || 0) > 0)
@@ -1114,21 +1899,15 @@ function enrichStockStrategyMetrics(s) {
   return s;
 }
 
-// 依據「當前台灣日期對應的法定最晚申報季別與月營收期限」計算合法最低期別（避免 45 天財報空窗期誤殺尚未公布最新季報的好股）
-function getStatutoryMinReportPeriods(now = new Date()) {
-  // Convert to Taiwan local date (UTC+8)
+// 證交法第 36 條法定申報期限容錯（避免 45 天財報空窗期誤殺好股）
+export function getStatutoryMinReportPeriods(now = new Date()) {
   const twNow = new Date(now.getTime() + 8 * 3600 * 1000);
   const westYear = twNow.getUTCFullYear();
   const rocYear = westYear - 1911;
-  const month = twNow.getUTCMonth() + 1; // 1..12
-  const day = twNow.getUTCDate();        // 1..31
+  const month = twNow.getUTCMonth() + 1;
+  const day = twNow.getUTCDate();
   const md = month * 100 + day;
 
-  // 台股季報法定申報截止日（含金控/OpenAPI 同步寬限緩衝）：
-  // - 03/31 截止申報去年 Q4 年報（04/05 前容許去年 Q3 財報通過）
-  // - 05/15 截止申報當年 Q1 季報（05/20 前容許去年 Q4 財報通過）
-  // - 08/14 (金控 08/31) 截止申報當年 Q2 季報（09/02 前容許當年 Q1 財報通過）
-  // - 11/14 (金控 11/29) 截止申報當年 Q3 季報（12/02 前容許當年 Q2 財報通過）
   let minEpsYear = rocYear;
   let minEpsQuarter = 3;
   if (md <= 405) {
@@ -1148,7 +1927,6 @@ function getStatutoryMinReportPeriods(now = new Date()) {
     minEpsQuarter = 3;
   }
 
-  // 月營收法定每月 10 日前申報上月營收（含假日與 OpenAPI 緩衝至 15 日：15 日前容許 M-2 月，16 日起要求 M-1 月）
   const curMonthSerial = rocYear * 12 + month;
   const minRevMonthSerial = day <= 15 ? (curMonthSerial - 2) : (curMonthSerial - 1);
 
@@ -1158,174 +1936,53 @@ function getStatutoryMinReportPeriods(now = new Date()) {
   };
 }
 
-// Shared Position Sizing helper
-// 支援兩種模式（不強迫死板預設本金）：
-// - mode: 'single'（預設，模式 A：直接指定單筆預算 amount，不再乘以 25%；搭配停損距離與單筆最大虧損 1.5% 折算本筆風控）
-// - mode: 'account'（模式 B：依總帳戶資金 amount 分配，套用 maxPosPct=25% 單檔上限與 riskPct=1.5% 單筆風險）
-export function calculateSuggestedPosition(close, stopPrice, opts = {}) {
-  const mode = opts.mode === 'account' ? 'account' : 'single';
-  const rawAmt = opts.amount !== undefined ? Number(opts.amount) : Number(opts.capital);
-  const amount = Number.isFinite(rawAmt) && rawAmt > 0 ? rawAmt : 0;
-  const riskPct = Number(opts.riskPct) > 0 ? Number(opts.riskPct) : 1.5;
-  const maxPosPct = Number(opts.maxPosPct) > 0 ? Number(opts.maxPosPct) : 25;
-
-  if (amount <= 0) {
-    return {
-      valid: false,
-      emptyBudget: true,
-      mode,
-      lotsText: '請輸入預計投入金額',
-      shares: 0,
-      lots: 0,
-      odd: 0,
-      investAmt: 0,
-      estLossAmt: 0,
-      perShareRisk: 0,
-      minFeeApplied: false,
-      amount: 0,
-      riskPct,
-      maxPosPct
-    };
-  }
-
-  const priceDiff = close - stopPrice;
-  if (!close || close <= 0 || !stopPrice || stopPrice <= 0 || priceDiff <= 0) {
-    return {
-      valid: false,
-      emptyBudget: false,
-      mode,
-      lotsText: '無效停損',
-      shares: 0,
-      lots: 0,
-      odd: 0,
-      investAmt: 0,
-      estLossAmt: 0,
-      perShareRisk: 0,
-      minFeeApplied: false,
-      amount,
-      riskPct,
-      maxPosPct
-    };
-  }
-
-  // 模式 A（直接指定單筆預算）：本筆投入上限即為 amount（不乘 25%）；風控以等效 4 檔配置折算本筆最大可承受虧損 (amount * 4 * riskPct%)
-  // 模式 B（依總帳戶資金分配）：單檔投入上限 = amount * maxPosPct%，單筆最大可承受虧損 = amount * riskPct%
-  const maxPosBudget = mode === 'single' ? amount : (amount * (maxPosPct / 100));
-  const maxLossBudget = mode === 'single' ? (amount * 4 * (riskPct / 100)) : (amount * (riskPct / 100));
-
-  // 同時滿足 (A) 0.6% 比例稅費上限 與 (B) 最低 40 元來回手續費緩衝上限：
-  // totalLoss(S) = S * priceDiff + max(close * S * 0.006, 40) <= maxLossBudget
-  const sharesByPctFee = Math.floor(maxLossBudget / (priceDiff + close * 0.006));
-  const sharesByMinFee = maxLossBudget > 40 ? Math.floor((maxLossBudget - 40) / priceDiff) : 0;
-  const sharesByRisk = Math.max(0, Math.min(sharesByPctFee, sharesByMinFee));
-  const sharesByCap = Math.floor(maxPosBudget / close);
-
-  const shares = Math.max(0, Math.min(sharesByRisk, sharesByCap));
-  const lots = Math.floor(shares / 1000);
-  const odd = shares % 1000;
-
-  const rawPctFee = close * shares * 0.006;
-  const totalFee = shares > 0 ? Math.max(rawPctFee, 40) : 0;
-  const minFeeApplied = shares > 0 && rawPctFee < 40;
-  const feePerShare = shares > 0 ? (totalFee / shares) : Math.max(close * 0.006, 40);
-  const perShareRisk = priceDiff + feePerShare;
-
-  const investAmt = Math.round(shares * close);
-  const estLossAmt = shares > 0 ? Math.round(shares * perShareRisk) : 0;
-
-  let lotsText = '0 股 (預算不足)';
-  if (shares > 0) {
-    if (lots === 0) {
-      lotsText = `${odd} 股`;
-    } else if (odd === 0) {
-      lotsText = `${lots} 張`;
-    } else {
-      lotsText = `${lots} 張 ${odd} 股`;
-    }
-  }
-
-  return {
-    valid: true,
-    emptyBudget: false,
-    mode,
-    shares,
-    lots,
-    odd,
-    lotsText,
-    investAmt,
-    estLossAmt,
-    perShareRisk,
-    minFeeApplied,
-    cappedByPos: sharesByCap < sharesByRisk,
-    amount,
-    maxPosBudget,
-    maxLossBudget,
-    riskPct,
-    maxPosPct
-  };
-}
-
-// Shared Trailing-Stop (移動停利：支援 🏃短波段 與 🐢中線大波段 兩種寬度) evaluator
-export function evaluatePositionTrailing(p, stock) {
+/**
+ * 持股管家「動態保本與移動鎖利評估」（整合規格 7：+5% 保本 ceil(買價*1.008)、+8% 移動鎖利 floor(最高價*0.96)）
+ */
+export function evaluatePositionTrailing(p, stock, liveQuote = null) {
   const isMid = p.horizon === 'mid';
-  const cur = stock?.kline?.close ?? p.buyPrice;
+  const cur = liveQuote?.price ?? stock?.kline?.close ?? p.buyPrice;
   const ma20 = stock?.kline?.ma20 ?? null;
   const ma60 = stock?.kline?.ma60 ?? null;
   const guideMa = isMid ? (ma60 ?? ma20) : ma20;
   const bars = stock?.kline?.bars || [];
-  const buyDate = p.buyDate || '2000-01-01';
 
-  let peakPrice = Math.max(Number(p.buyPrice) || 0, Number(p.peakPrice) || 0, cur);
-  for (const b of bars) {
-    if (b.date >= buyDate && b.high > peakPrice) {
-      peakPrice = b.high;
-    }
-  }
+  const probePos = {
+    ...p,
+    highestPrice: Math.max(
+      Number(p.buyPrice) || 0,
+      Number(p.highestPrice) || 0,
+      Number(p.peakPrice) || 0,
+      Number(liveQuote?.dayHigh) || 0,
+      cur
+    )
+  };
+  const dyn = computeDynamicDefense(probePos, cur, bars);
 
-  const buyPrice = Number(p.buyPrice) || cur;
-  const baseStop = Number(p.stopPrice) || +(buyPrice * (isMid ? 0.92 : 0.95)).toFixed(2);
-  const targetPrice = Number(p.targetPrice) || +(buyPrice * (isMid ? 1.2 : 1.1)).toFixed(2);
-  const peakGainPct = buyPrice > 0 ? ((peakPrice - buyPrice) / buyPrice) * 100 : 0;
-  const pnlPct = buyPrice > 0 ? ((cur - buyPrice) / buyPrice) * 100 : 0;
+  const peakPrice = dyn.highestPrice;
+  const buyPrice = dyn.buyPrice;
+  const baseStop = dyn.baseStop;
+  const targetPrice = dyn.targetPrice;
+  const peakGainPct = dyn.maxGainPct;
+  const pnlPct = dyn.currentPnlPct;
 
-  let trailingMode = 'none'; // 'none' | 'breakeven' | 'trailing'
-  let effectiveStop = baseStop;
-  let trailingNote = '';
-
-  const trailTriggerPct = isMid ? 22 : 15;
-  const breakEvenTriggerPct = isMid ? 12 : 8;
-  const pullRatio = isMid ? 0.89 : 0.93; // Mid-term allows 11% wave breathing room; short-term 7%
-  const lockRatio = isMid ? 0.50 : 0.55;
-
-  if (peakGainPct >= trailTriggerPct) {
-    const pullStop = +(peakPrice * pullRatio).toFixed(2);
-    const lockStop = +(buyPrice + (peakPrice - buyPrice) * lockRatio).toFixed(2);
-    const maFloor = (isMid && ma60) ? +(ma60 * 0.98).toFixed(2) : 0;
-    const raised = Math.max(baseStop, pullStop, lockStop, maFloor <= cur ? maFloor : 0);
-    if (raised > baseStop) {
-      trailingMode = 'trailing';
-      effectiveStop = raised;
-      const lockedPct = (((effectiveStop - buyPrice) / buyPrice) * 100).toFixed(1);
-      trailingNote = `🎢 ${isMid ? '中線' : ''}移動停利已啟動！最高漲到 ${peakPrice} 元，保底線自動墊高到 ${effectiveStop} 元（鎖住 +${lockedPct}% 獲利）`;
-    }
-  } else if (peakGainPct >= breakEvenTriggerPct) {
-    const breakevenPlus = +(buyPrice * (isMid ? 1.018 : 1.012)).toFixed(2);
-    if (breakevenPlus > baseStop) {
-      trailingMode = 'breakeven';
-      effectiveStop = breakevenPlus;
-      trailingNote = `🛡️ 保本鎖利已啟動！曾漲到 ${peakPrice} 元，防守線已墊高到成本之上（${effectiveStop} 元）`;
-    }
-  }
+  let trailingMode = dyn.stage === 'trailing' ? 'trailing' : dyn.stage === 'breakeven' ? 'breakeven' : 'none';
+  let effectiveStop = dyn.suggestedDefensePrice;
+  const trailingNote = dyn.stageAdvice;
 
   let alertType = 'safe_hold';
-  if (effectiveStop > 0 && cur <= effectiveStop) {
-    alertType = trailingMode !== 'none' && effectiveStop > buyPrice ? 'trailing_take_profit' : 'stop_loss';
+  if (baseStop > 0 && cur <= baseStop) {
+    alertType = 'stop_loss';
+  } else if (dyn.stage === 'trailing' && cur <= effectiveStop) {
+    alertType = 'trailing_take_profit';
+  } else if (dyn.stage === 'breakeven' && cur <= effectiveStop) {
+    alertType = 'breakeven_exit';
+  } else if (targetPrice > 0 && cur >= targetPrice) {
+    alertType = 'target_hit';
   } else if (guideMa !== null && cur < guideMa && trailingMode === 'none') {
     alertType = 'below_ma';
   } else if (trailingMode === 'trailing') {
     alertType = 'trailing_riding';
-  } else if (targetPrice > 0 && cur >= targetPrice) {
-    alertType = 'target_hit';
   }
 
   return {
@@ -1335,10 +1992,13 @@ export function evaluatePositionTrailing(p, stock) {
     ma60,
     guideMa,
     peakPrice,
+    highestPrice: peakPrice,
     peakGainPct,
     pnlPct,
     baseStop,
     effectiveStop,
+    suggestedOrderLimit: dyn.suggestedOrderLimit,
+    stageBadge: dyn.stageBadge,
     targetPrice,
     trailingMode,
     trailingNote,
@@ -1346,23 +2006,26 @@ export function evaluatePositionTrailing(p, stock) {
   };
 }
 
-// Build complete 3-gate + 4-strategy stock screener universe
+// Build complete stock screener universe
 export async function buildScreenerData(forceRefresh = false) {
   if (!forceRefresh && universeCache && Date.now() - lastBuildTime < 15 * 60 * 1000) {
     return universeCache;
   }
 
-  const [instDays, fundamentals, watchlist, marketWeather] = await Promise.all([
+  const [instDays, fundamentals, watchlist, marketWeather, restrictedPayload, exDivPayload] = await Promise.all([
     getRecentInstitutionalHistory(6),
     getAllFundamentals(forceRefresh),
     getWatchlist(),
-    fetchMarketWeather(forceRefresh)
+    fetchMarketWeather(forceRefresh),
+    fetchRestrictedStocksMap(forceRefresh),
+    fetchExDividendMap(forceRefresh)
   ]);
 
+  const restrictedMap = restrictedPayload?.map || {};
+  const exDivMap = exDivPayload?.map || {};
   const latestInstDate = instDays[0]?.date || '未知';
   const allStocksMap = new Map();
 
-  // Seed with fundamentals
   for (const [code, f] of Object.entries(fundamentals)) {
     allStocksMap.set(code, {
       ...f,
@@ -1376,8 +2039,6 @@ export async function buildScreenerData(forceRefresh = false) {
     });
   }
 
-  // Merge institutional history (newest -> oldest)
-  // Collect all stock codes appearing in institutional reports (includes ETFs like 0050!)
   const codesInInst = new Set();
   for (const day of instDays) {
     for (const [code, rec] of Object.entries(day.records)) {
@@ -1443,14 +2104,11 @@ export async function buildScreenerData(forceRefresh = false) {
     stock.foreignStreak = fStreak;
     stock.trust5dLots = t5d;
     stock.foreign5dLots = f5d;
-    stock.instDaily = dailyArr.reverse(); // oldest -> newest
+    stock.instDaily = dailyArr.reverse();
   }
 
-  // Evaluate Gate 1 (籌碼面) & Gate 2 (基本面排雷) on all 4-digit common stocks
   const candidates = [];
   const searchIndex = [];
-
-  // 依據「當前日期對應的法定最晚申報季別與月營收期限」檢查財報時效，避免 45 天公布期內因少數公司搶先公布而誤殺合法上一季好股
   const { minQuarterSerial, minRevMonthSerial } = getStatutoryMinReportPeriods(new Date());
 
   for (const stock of allStocksMap.values()) {
@@ -1458,14 +2116,20 @@ export async function buildScreenerData(forceRefresh = false) {
     const isETF = /^00\d+[A-Z]?$/.test(stock.code);
     if (!isCommonStock && !isETF) continue;
 
+    const sectorInfo = resolveStockSector(stock.code, stock.industry, stock.market);
+    stock.sector = sectorInfo.primary;
+    stock.secondarySectors = sectorInfo.secondary;
+    stock.allSectors = sectorInfo.allSectors;
+
     searchIndex.push({
       code: stock.code,
       name: stock.name,
       market: stock.market,
-      industry: stock.industry || (isETF ? 'ETF' : '一般股票')
+      industry: stock.industry || (isETF ? 'ETF' : '一般股票'),
+      sector: stock.sector,
+      isRestricted: Boolean(restrictedMap[stock.code])
     });
 
-    // 【模組 2-5：基本面獲利確認（法定申報期容錯）】
     const qSerial = (stock.epsYear && stock.epsQuarter) ? (stock.epsYear * 4 + stock.epsQuarter) : 0;
     const revStr = String(stock.revMonth || '').trim();
     let revSerial = 0;
@@ -1481,14 +2145,13 @@ export async function buildScreenerData(forceRefresh = false) {
 
     const trailing4QPositive = stock.pe !== null && stock.pe > 0;
     const epsOk = stock.eps !== null && stock.eps > 0 && trailing4QPositive;
-    const opMarginOk = stock.opMargin === null ? /金融|銀行|保險|金控/.test(stock.industry || '') : stock.opMargin > 0;
+    const opMarginOk = stock.opMargin === null ? /金融|銀行|保險|金控|壽險/.test(stock.industry || '') : stock.opMargin > 0;
     const revOk = stock.revYoY !== null && stock.revYoY > 0;
     const peReasonable = stock.pe === null || (stock.pe > 0 && stock.pe <= 45);
 
     stock.fundamentalPass = isETF ? true : (stock.isFreshReport && revOk && epsOk && opMarginOk);
     stock.peWarning = stock.pe !== null && stock.pe > 50;
 
-    // Gate 1 score: prioritize 投信連買 (swing trader favorite!) & 外資連買
     const instScore =
       (stock.trustStreak >= 2 ? stock.trustStreak * 28 : 0) +
       (stock.foreignStreak >= 2 ? stock.foreignStreak * 18 : 0) +
@@ -1499,14 +2162,15 @@ export async function buildScreenerData(forceRefresh = false) {
 
     stock.instScore = +instScore.toFixed(1);
 
-    if (isCommonStock && (stock.trustStreak >= 2 || stock.foreignStreak >= 3 || stock.trustTodayLots >= 80 || stock.foreignTodayLots >= 600 || watchlist.includes(stock.code))) {
+    // 處置股與全額交割股自動排除於主選股候選池（僅自選股保留供查詢警示）
+    const isRestricted = Boolean(restrictedMap[stock.code]);
+    if (isCommonStock && !isRestricted && (stock.trustStreak >= 2 || stock.foreignStreak >= 3 || stock.trustTodayLots >= 80 || stock.foreignTodayLots >= 600 || watchlist.includes(stock.code))) {
       candidates.push(stock);
     } else if (watchlist.includes(stock.code)) {
       candidates.push(stock);
     }
   }
 
-  // Pick top 110 candidates (plus ALL watchlist items) to enrich with 9-month adjusted K-line & signals!
   candidates.sort((a, b) => {
     const aw = watchlist.includes(a.code) ? 1 : 0;
     const bw = watchlist.includes(b.code) ? 1 : 0;
@@ -1514,28 +2178,43 @@ export async function buildScreenerData(forceRefresh = false) {
     return b.instScore - a.instScore;
   });
 
-  const topPool = candidates.slice(0, 110);
+  const topPool = candidates.slice(0, 100);
 
-  await mapConcurrent(topPool, 12, async (stock) => {
-    const kline = await fetchStockKlineAndSignal(stock.code, stock.market, forceRefresh);
-    if (kline) {
-      stock.kline = kline;
+  // 嚴格遵守 Yahoo Finance 限流保護：併發上限 4 筆、若需聯網每批間隔 350ms（快取命中時免等待）
+  const uncachedPool = [];
+  const todayCompact = formatYMD(new Date()).compact;
+  for (const stock of topPool) {
+    if (!forceRefresh) {
+      const cached = await readJsonCache(`kline_v6_adj1y_${stock.code}_${todayCompact}`, 45 * 60 * 1000);
+      if (cached) {
+        stock.kline = cached;
+        continue;
+      }
     }
-  });
+    uncachedPool.push(stock);
+  }
 
-  // 【模組 2-6：基本流動性門檻 MV5 > 500 張，並直接剔除爆量出貨嫌疑標的（自選股則保留供查詢）】
+  if (uncachedPool.length > 0) {
+    await mapYahooBatched(uncachedPool, async (stock) => {
+      const kline = await fetchStockKlineAndSignal(stock.code, stock.market, forceRefresh);
+      if (kline) {
+        stock.kline = kline;
+      }
+    }, { concurrency: 4, batchDelayMs: 350 });
+  }
+
+  // 基本流動性門檻 MV5 > 500 張，剔除爆量出貨嫌疑與處置／全額交割股（自選股保留供查詢）
   const enrichedStocks = topPool
-    .filter(s => s.kline && s.kline.liquidityPass && !s.kline.climaxExcluded)
-    .concat(topPool.filter(s => s.kline && (!s.kline.liquidityPass || s.kline.climaxExcluded) && watchlist.includes(s.code)));
+    .filter(s => s.kline && s.kline.liquidityPass && !s.kline.climaxExcluded && !restrictedMap[s.code])
+    .concat(topPool.filter(s => s.kline && (!s.kline.liquidityPass || s.kline.climaxExcluded || restrictedMap[s.code]) && watchlist.includes(s.code)));
 
-  // Deduplicate & compute overall 4-Strategy SOP match rank
   const seen = new Set();
   const finalStocks = [];
   for (const s of enrichedStocks) {
     if (seen.has(s.code)) continue;
     seen.add(s.code);
 
-    enrichStockStrategyMetrics(s);
+    enrichStockStrategyMetrics(s, restrictedMap, exDivMap);
     const sig = s.kline.signalType;
     const eng = s.kline.engineStatus;
     const gate2Pass = /^00/.test(s.code) || s.fundamentalPass;
@@ -1553,7 +2232,22 @@ export async function buildScreenerData(forceRefresh = false) {
   finalStocks.sort((a, b) => b.totalRankScore - a.totalRankScore);
   searchIndex.sort((a, b) => a.code.localeCompare(b.code));
 
-  // Derive latestPriceDate from enriched stocks & TAIEX index for 【功能 D：資料日期防呆】
+  // 【規格 3】計算當日綠燈清單強勢共振族群（同細分題材 >= 3 檔）
+  const sectorCounter = new Map();
+  for (const s of finalStocks) {
+    if (!s.all3GatesPass) continue;
+    for (const sec of (s.allSectors || [s.sector])) {
+      if (!sec || sec === '一般股票' || sec === 'ETF') continue;
+      const list = sectorCounter.get(sec) || [];
+      list.push(`${s.code} ${s.name}`);
+      sectorCounter.set(sec, list);
+    }
+  }
+  const hotSectors = [...sectorCounter.entries()]
+    .filter(([, arr]) => arr.length >= 3)
+    .sort((a, b) => b[1].length - a[1].length)
+    .map(([sector, stocks]) => ({ sector, count: stocks.length, stocks }));
+
   let latestPriceDate = marketWeather?.taiex?.lastDate || marketWeather?.otc?.lastDate || '';
   for (const s of finalStocks) {
     if (s.kline?.lastDate && s.kline.lastDate > latestPriceDate) {
@@ -1568,6 +2262,13 @@ export async function buildScreenerData(forceRefresh = false) {
     instDates: instDays.map(d => d.date),
     totalScanned: searchIndex.length,
     marketWeather,
+    restrictionStatus: {
+      verified: restrictedPayload.verified,
+      note: restrictedPayload.verifyNote
+    },
+    restrictedMap,
+    exDivMap,
+    hotSectors,
     stocks: finalStocks,
     allStocksMap,
     searchIndex
@@ -1576,18 +2277,44 @@ export async function buildScreenerData(forceRefresh = false) {
   return universeCache;
 }
 
-// Fetch complete single-stock detail (works for ANY of the ~1,900 TWSE/TPEx stocks or ETFs!)
+// Fetch complete single-stock detail (works for ANY of the ~1,980 TWSE/TPEx stocks, including restricted/disposal stocks!)
 export async function getSingleStockDetail(code) {
   const universe = await buildScreenerData(false);
   const c = String(code).trim().toUpperCase();
-  const base = universe.allStocksMap.get(c);
-  if (!base) return null;
+  let base = universe.allStocksMap.get(c);
+  if (!base) {
+    const mm = runtimeMarketMap.get(c);
+    if (!mm) return null;
+    base = {
+      code: c,
+      name: mm.name || c,
+      market: mm.market,
+      industry: '',
+      pe: null,
+      dividendYield: null,
+      pb: null,
+      revYoY: null,
+      revMoM: null,
+      revMonth: '',
+      eps: null,
+      epsPeriod: '',
+      opMargin: null,
+      fundamentalPass: false,
+      trustStreak: 0,
+      foreignStreak: 0,
+      trustTodayLots: 0,
+      foreignTodayLots: 0,
+      trust5dLots: 0,
+      foreign5dLots: 0,
+      instDaily: []
+    };
+  }
 
   if (!base.kline) {
     base.kline = await fetchStockKlineAndSignal(base.code, base.market, false);
   }
   if (!base.kline) return null;
 
-  enrichStockStrategyMetrics(base);
+  enrichStockStrategyMetrics(base, universe.restrictedMap, universe.exDivMap);
   return base;
 }

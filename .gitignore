@@ -1,8 +1,5 @@
 node_modules/
-data/cache/
-data/positions.json
-data/watchlist.json
-data/line_user.json
+data/
 Obsidian/
 .DS_Store
 *.log

@@ -8,42 +8,87 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="台股紅綠燈" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚦</text></svg>" />
-  <title>台股無腦紅綠燈選股器（自動買賣點提醒 ＋ 圖表買賣箭頭）</title>
+  <title>台股無腦紅綠燈選股器 × 時事新聞趨勢專區（v4 實戰封版）</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <!-- 【規格 14】網頁簡易訪問密碼鎖（僅當後端設定 APP_ACCESS_PIN 時彈出） -->
+  <div id="pin-lock-overlay" class="pin-overlay" style="display:none;">
+    <div class="pin-card">
+      <div style="font-size:2rem; margin-bottom:6px;">🔒</div>
+      <h2 style="margin:0 0 6px; font-size:1.18rem;">台股紅綠燈管家・通行驗證</h2>
+      <p style="margin:0 0 14px; font-size:0.83rem; color:var(--muted);">已啟用個人密碼鎖保護雲端持股與 LINE 額度，驗證通過後此裝置將自動記住。</p>
+      <form id="pin-form">
+        <input id="pin-input" type="password" class="pin-input" placeholder="請輸入 APP_ACCESS_PIN 通行密碼" autocomplete="current-password" />
+        <div id="pin-error" class="pin-error" style="display:none;"></div>
+        <button type="submit" class="btn btn-primary" style="width:100%; margin-top:10px; padding:10px;">🔓 解鎖進入看盤</button>
+      </form>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
-        <h1>🚦 台股「無腦紅綠燈」買賣提醒選股器</h1>
+        <h1>🚦 台股「無腦紅綠燈」波段管家 <span class="v4-tag">v4 實戰封版</span></h1>
         <p id="status-line">正在從台灣證交所 / 櫃買中心載入最新盤後資料...</p>
       </div>
       <div class="header-actions">
-        <div class="search-wrap">
-          <input id="search-input" class="search-input" type="text" placeholder="🔍 輸入任一股號或名稱 (如 2330、鴻海、0050)..." autocomplete="off" />
+        <div class="search-wrap" id="header-search-wrap">
+          <input id="search-input" class="search-input" type="text" placeholder="🔍 輸入任一股號或名稱 (如 2330、雙鴻、6442)..." autocomplete="off" />
           <div id="search-dropdown" class="search-dropdown"></div>
         </div>
-        <button id="btn-refresh" class="btn">🔄 更新最新收盤價</button>
+        <button id="btn-refresh" class="btn">🔄 更新最新報價</button>
+        <button id="btn-pin-logout" class="btn" style="display:none;" title="清除本機已記住的通行密碼">🔒 鎖定</button>
       </div>
+    </div>
+
+    <!-- 【規格 13】頂端主專區分頁切換：量化買賣訊號 vs 純新聞重訊熱度追蹤 -->
+    <div class="main-nav-tabs">
+      <button type="button" class="main-nav-btn active" data-main-view="screener">
+        🚦 台股紅綠燈選股 <small>量化買賣點・投資先生委託價</small>
+      </button>
+      <button type="button" class="main-nav-btn" data-main-view="news">
+        📰 時事新聞趨勢專區 <small>官方重訊・台美股題材熱度</small>
+      </button>
     </div>
   </header>
 
-  <!-- Top Data Date Guard + Dual Market Traffic Lights (TAIEX & OTC) + Butler -->
+  <!-- 頂端共用警示與風向總覽（連虧熔斷、資料日期、隔夜美股、雙大盤紅綠燈） -->
   <div class="butler-wrap">
-    <!-- 功能 D：資料日期防呆 -->
+    <!-- 【規格 8】連虧熔斷保護紅色警告橫幅（僅統計 [實戰持股]） -->
+    <div id="circuit-breaker-banner" class="circuit-breaker-banner" style="display:none;">
+      <div id="cb-banner-text">🚨 觸發連虧熔斷保護</div>
+      <button id="btn-dismiss-cb" type="button" class="btn btn-cb-dismiss">我已冷靜，暫時解除橫幅</button>
+    </div>
+
+    <!-- 資料日期防呆 ＋ 處置股驗證狀態 -->
     <div id="data-date-bar" class="date-guard-bar">
       <div class="dg-pills">
-        <span class="dg-pill">📈 最新股價日期：<b id="dg-price-date">載入中...</b> <small style="color:#93c5fd;">(還原權息K線)</small></span>
+        <span class="dg-pill">📈 最新股價日期：<b id="dg-price-date">載入中...</b> <small style="color:#93c5fd;">(1年還原權息K線)</small></span>
         <span class="dg-pill">🏦 最新法人籌碼日期：<b id="dg-inst-date">載入中...</b></span>
+        <span class="dg-pill" id="dg-restrict-pill">🛡️ 處置／全額交割過濾：<b id="dg-restrict-status">載入中...</b></span>
       </div>
       <span id="dg-sync-hint" class="dg-sync-hint">正在核對資料更新狀態...</span>
     </div>
 
-    <!-- 功能 A：大盤與櫃買指數（OTC）雙紅綠燈 ＋ 防拉積盤提示 -->
+    <!-- 【規格 9】隔夜美股三大風向指標（紅漲綠跌）＋ 08:30 重挫撤單警戒 -->
+    <div id="us-overnight-bar" class="us-overnight-bar">
+      <span class="us-bar-label">🇺🇸 隔夜美股收盤風向：</span>
+      <div class="us-pills" id="us-overnight-pills">
+        <span class="us-pill">費城半導體 (^SOX) <b>載入中...</b></span>
+        <span class="us-pill">那斯達克 (^IXIC) <b>載入中...</b></span>
+        <span class="us-pill">台積電 ADR (TSM) <b>載入中...</b></span>
+      </div>
+      <div id="us-crash-banner" class="us-crash-inline" style="display:none;"></div>
+    </div>
+
+    <!-- 雙大盤紅綠燈（TWII ＋ OTC）＋ 防拉積盤提示 ＋ 強勢共振族群提醒 -->
     <section class="dual-index-wrap">
       <div id="tsmc-pull-banner" class="tsmc-pull-banner" style="display:none;">
-        ⚠️ <b>拉積盤警戒：中小型股建議縮減部位</b>（目前加權指數為綠燈，但代表中小型股的櫃買指數 OTC 為黃燈/紅燈，資金僅集中在大型權值股！）
+        ⚠️ <b>拉積盤警戒：中小型股建議縮減部位</b>（目前加權指數為綠燈，但代表中小型股的櫃買指數 OTC 為黃燈/紅燈，資金僅集中大型權值股！）
       </div>
+      <div id="hot-sector-banner" class="hot-sector-banner" style="display:none;"></div>
+
       <div class="dual-index-grid">
         <div id="idx-card-taiex" class="idx-card idx-yellow">
           <div class="idx-top">
@@ -68,313 +113,484 @@
         </div>
       </div>
     </section>
-
-    <!-- 模組 4-3 ＆ 模組 2-6：頂端建議買進股數計算器（模式 A 指定單筆預算 ／ 模式 B 總帳戶資金分配）＋ 量能濾網可調參數 -->
-    <section class="pos-ctrl-bar">
-      <div class="pcb-head">
-        <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
-          <strong>🧮 資金試算模式：</strong>
-          <div class="bmode-switch">
-            <button type="button" class="bmode-pill active" data-bmode="single">🎯 模式 A：直接指定單筆預算（不打折）</button>
-            <button type="button" class="bmode-pill" data-bmode="account">🏦 模式 B：依總帳戶資金分配（套用25%）</button>
-          </div>
-        </div>
-        <span id="pcb-summary" style="font-size:0.78rem; color:#fde047;">💡 請輸入預計投入金額（系統會自動記憶於瀏覽器，下次開啟免重填）</span>
-      </div>
-      <div class="pcb-grid">
-        <div class="field">
-          <label id="lbl-budget-amt">💵 本筆預計投入預算（元）</label>
-          <input id="top-capital" type="number" value="" placeholder="例如 20000" step="1000" min="0" />
-        </div>
-        <div class="field">
-          <label id="lbl-risk-pct">🛡️ 單筆最大虧損比例（%）</label>
-          <input id="top-risk-pct" type="number" value="1.5" step="0.1" min="0.2" max="10" />
-        </div>
-        <div id="field-max-pos" class="field" style="display:none;">
-          <label>📦 單檔最高資金上限（%）</label>
-          <input id="top-max-pos-pct" type="number" value="25" step="5" min="5" max="100" />
-        </div>
-        <div class="field">
-          <label>📊 起漲量能倍數（×MV5）</label>
-          <input id="top-vol-breakout" type="number" value="1.2" step="0.1" min="0.8" max="3.0" />
-        </div>
-        <div class="field">
-          <label>🔥 爆量警戒倍數（×MV5）</label>
-          <input id="top-vol-climax" type="number" value="3.0" step="0.2" min="2.0" max="5.0" />
-        </div>
-      </div>
-    </section>
-
-    <section class="butler-card">
-      <div class="butler-header">
-        <div>
-          <strong style="font-size:1rem;">🔔 我的持股 ＆ 模擬練習「自動賣出提醒管家」</strong>
-          <span id="butler-summary" style="font-size:0.8rem; color:var(--muted); margin-left:8px;"></span>
-        </div>
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <span id="cloud-mem-badge" style="font-size:0.75rem; font-weight:700; padding:4px 10px; border-radius:999px; background:rgba(148,163,184,0.15); color:#cbd5e1; border:1px solid rgba(148,163,184,0.3);">☁️ 檢查記憶庫...</span>
-          <button id="btn-line-push" class="btn btn-success" style="padding:5px 11px; font-size:0.8rem;">📲 傳送提醒到我的 LINE</button>
-        </div>
-      </div>
-      <div id="butler-body">
-        <div class="butler-empty">
-          💡 你目前還沒有登記任何股票。在下方點選任一檔股票，按 <b>「➕ 登記買進 / 模擬練習」</b>，系統就會每天自動幫你盯緊賣出時機！
-        </div>
-      </div>
-    </section>
   </div>
 
-  <main class="layout">
-    <!-- Left Column: Foolproof Traffic-Light List -->
-    <section class="card">
-      <div class="horizon-switch">
-        <button id="btn-mode-short" class="horizon-btn active" data-horizon="short" type="button">
-          <span class="hb-title">🏃 短波段模式</span>
-          <span class="hb-sub">看藍色月線 · 抱 2～6 週</span>
-        </button>
-        <button id="btn-mode-mid" class="horizon-btn" data-horizon="mid" type="button">
-          <span class="hb-title">🐢 中線大波段</span>
-          <span class="hb-sub">看紫色生命線 · 抱 2～6 個月</span>
-        </button>
-      </div>
-
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong id="list-heading" style="font-size:0.98rem;">📋 傻瓜選股清單（點股票看買賣價）</strong>
-        <span id="list-count" style="font-size:0.8rem; color:var(--muted);">載入中...</span>
-      </div>
-
-      <div class="filter-tabs">
-        <button data-tab="sop_buy" class="tab-pill active">🟢 現在可買清單</button>
-        <button data-tab="power_green" class="tab-pill">⭐ 雙引擎強力綠燈</button>
-        <button data-tab="whale_lock" class="tab-pill">🐋 投信重金包場</button>
-        <button data-tab="all" class="tab-pill">🔥 大戶正在買</button>
-        <button data-tab="wait_pullback" class="tab-pill">🟡 漲太高(等降價)</button>
-        <button data-tab="watchlist" class="tab-pill">⭐ 自選 ＆ 持股</button>
-      </div>
-
-      <div class="sub-filter">
-        <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
-          <input id="chk-fund" type="checkbox" checked />
-          <span>自動幫我避開賠錢/衰退的地雷公司</span>
-        </label>
-      </div>
-
-      <div id="stock-list" class="stock-list">
-        <div style="padding:24px; text-align:center; color:var(--muted);">正在掃描上市＋上櫃近 2,000 檔股票，首次載入約需 5～10 秒...</div>
-      </div>
-    </section>
-
-    <!-- Right Column: Foolproof Traffic Light + Arrow K-Line + Position Sizing -->
-    <section class="detail-stack" id="detail-pane">
-      <!-- Card 1: Foolproof Traffic Light Action Command -->
-      <div class="card">
-        <div class="stock-header">
-          <div class="sh-left">
-            <h2>
-              <span id="d-title">--</span>
-              <span id="d-market" class="market-tag">--</span>
-              <button id="btn-star" class="btn" style="padding:4px 10px; font-size:0.8rem;">☆ 收藏自選</button>
-            </h2>
-            <div id="d-sub" style="font-size:0.82rem; color:var(--muted); margin-top:4px;">請從左側點選股票，或由上方搜尋任意股號</div>
+  <!-- =====================================================================
+       專區一：🚦 台股紅綠燈選股 ＋ 持股賣出雷達管家
+       ===================================================================== -->
+  <div id="view-screener">
+    <div class="butler-wrap" style="margin-top:10px;">
+      <!-- 【規格 4】頂端資金試算模式 ＋ 券商零股手續費方案切換（1元低消 vs 20元低消） -->
+      <section class="pos-ctrl-bar">
+        <div class="pcb-head">
+          <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+            <strong>🧮 資金與手續費模式：</strong>
+            <div class="bmode-switch">
+              <button type="button" class="bmode-pill active" data-bmode="single">🎯 模式 A：指定單筆預算（不打折）</button>
+              <button type="button" class="bmode-pill" data-bmode="account">🏦 模式 B：總帳戶分配（套用25%）</button>
+            </div>
+            <div class="bmode-switch">
+              <button type="button" class="feemode-pill active" data-feemode="discount1">⚡ 電子零股 1 元低消（6折・預設）</button>
+              <button type="button" class="feemode-pill" data-feemode="standard20">🏛️ 一般 20 元低消（40元緩衝）</button>
+            </div>
           </div>
-          <div class="sh-price-box">
-            <div id="d-price" class="sh-price-big">--</div>
-            <div id="d-change" style="font-size:0.88rem; font-weight:600;">--</div>
+          <span id="pcb-summary" style="font-size:0.78rem; color:#fde047;">💡 請輸入預計投入金額（自動記憶於瀏覽器，下次開啟免重填）</span>
+        </div>
+        <div class="pcb-grid">
+          <div class="field">
+            <label id="lbl-budget-amt">💵 本筆預計投入預算（元）</label>
+            <input id="top-capital" type="number" value="" placeholder="例如 20000" step="1000" min="0" />
+          </div>
+          <div class="field">
+            <label id="lbl-risk-pct">🛡️ 單筆最大虧損比例（%）</label>
+            <input id="top-risk-pct" type="number" value="1.5" step="0.1" min="0.2" max="15" />
+          </div>
+          <div id="field-max-pos" class="field" style="display:none;">
+            <label>📦 單檔最高資金上限（%）</label>
+            <input id="top-max-pos-pct" type="number" value="25" step="5" min="5" max="100" />
+          </div>
+          <div class="field">
+            <label>🚨 月實戰虧損熔斷（佔預算%）</label>
+            <input id="top-monthly-loss-pct" type="number" value="20" step="5" min="5" max="100" />
+          </div>
+          <div class="field">
+            <label>📊 起漲量能倍數（×MV5）</label>
+            <input id="top-vol-breakout" type="number" value="1.2" step="0.1" min="0.8" max="3.0" />
+          </div>
+          <div class="field">
+            <label>🔥 爆量警戒倍數（×MV5）</label>
+            <input id="top-vol-climax" type="number" value="3.0" step="0.2" min="2.0" max="5.0" />
           </div>
         </div>
+      </section>
 
-        <!-- Giant Traffic Light Decision Box -->
-        <div id="traffic-box" class="traffic-box">
-          <div class="tl-header">
-            <div id="tl-headline" class="tl-headline">🚦 請點選左邊任一檔股票</div>
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-              <button id="btn-open-sim" class="btn btn-success">➕ 登記買進 / 模擬練習（自動盯賣點）</button>
-              <button id="btn-remove-pos" class="btn btn-danger" style="display:none;">💰 已賣出 / 移除提醒</button>
-            </div>
-          </div>
-          <div id="tl-reason" class="tl-reason">點選後，這裡會直接用「🟢可買 / 🟡等降價 / 🔴別買(該賣)」告訴你買進價與兩個賣出價！</div>
-
-          <div class="tl-prices">
-            <div class="tl-pbox">
-              <div id="tl-p1-label" class="tl-plabel">📥 哪裡可以買？</div>
-              <div id="tl-p1-val" class="tl-pval">--</div>
-              <div id="tl-p1-sub" class="tl-psub">--</div>
-            </div>
-            <div class="tl-pbox">
-              <div id="tl-p2-label" class="tl-plabel">🛑 跌到幾元要認賠賣？（保命價）</div>
-              <div id="tl-p2-val" class="tl-pval down">--</div>
-              <div id="tl-p2-sub" class="tl-psub">--</div>
-            </div>
-            <div class="tl-pbox">
-              <div id="tl-p3-label" class="tl-plabel">🎯 漲到幾元可賺錢賣？（收割價）</div>
-              <div id="tl-p3-val" class="tl-pval up">--</div>
-              <div id="tl-p3-sub" class="tl-psub">--</div>
-            </div>
-          </div>
-
-          <!-- Inline 1-Click Register Holding / Paper Trade Drawer -->
-          <div id="sim-drawer" class="sim-drawer">
-            <div style="font-weight:700; font-size:0.9rem; margin-bottom:8px; color:#93c5fd;">
-              📝 登記到「自動賣出提醒管家」（不用花真錢也能先模擬練習！）
-            </div>
-            <div class="calc-grid" style="margin-top:0;">
-              <div class="field">
-                <label>我的買進價 (元)</label>
-                <input id="sim-buy" type="number" step="0.5" />
-              </div>
-              <div class="field">
-                <label>買進股數 (1張=1000股)</label>
-                <input id="sim-shares" type="number" step="10" value="100" />
-              </div>
-              <div class="field">
-                <label>🛑 跌破幾元提醒我認賠賣</label>
-                <input id="sim-stop" type="number" step="0.5" />
-              </div>
-              <div class="field">
-                <label>🎯 漲到幾元提醒我賺錢賣</label>
-                <input id="sim-target" type="number" step="0.5" />
-              </div>
-              <div class="field" style="grid-column: 1 / -1;">
-                <label>🧭 這檔你想抱多久？（決定管家什麼時候才提醒你賣）</label>
-                <select id="sim-horizon" style="width:100%; background:var(--bg); border:1px solid var(--border); color:var(--text); padding:8px 10px; border-radius:7px; font-size:0.88rem;">
-                  <option value="short">🏃 短波段（抱 2～6 週：跌破藍色月線附近就提醒下車）</option>
-                  <option value="mid">🐢 中線大波段（抱 2～6 個月：守紫色 60 日生命線，不被幾天小跌洗掉）</option>
-                </select>
-              </div>
-            </div>
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-top:10px;">
-              <label style="font-size:0.82rem; color:#cbd5e1; cursor:pointer; display:flex; align-items:center; gap:6px;">
-                <input id="sim-is-paper" type="checkbox" checked />
-                <span>這是「模擬練習單」（勾選＝假錢練習；取消勾選＝我真的有買）</span>
-              </label>
-              <div style="display:flex; gap:8px;">
-                <button id="btn-cancel-sim" class="btn">取消</button>
-                <button id="btn-save-sim" class="btn btn-primary">✅ 確定加入提醒管家</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Collapsible 4-Gate Plain-Language Explanation -->
-        <details style="margin-top:12px;">
-          <summary style="cursor:pointer; font-size:0.84rem; color:#93c5fd; font-weight:600;">
-            🔍 點我看原因：為什麼系統給這個燈號？（四大策略白話體檢表）
-          </summary>
-          <div class="gates-grid">
-            <div class="gate-box">
-              <div class="gate-title"><span>1. 大戶有沒有重金包場？</span><span id="g1-icon">--</span></div>
-              <div id="g1-main" class="gate-main">--</div>
-              <div id="g1-sub" class="gate-sub">--</div>
-            </div>
-            <div class="gate-box">
-              <div class="gate-title"><span>2. 公司有沒有賺錢？</span><span id="g2-icon">--</span></div>
-              <div id="g2-main" class="gate-main">--</div>
-              <div id="g2-sub" class="gate-sub">--</div>
-            </div>
-            <div class="gate-box">
-              <div class="gate-title"><span>3. 現在價格靠近起漲線嗎？</span><span id="g3-icon">--</span></div>
-              <div id="g3-main" class="gate-main">--</div>
-              <div id="g3-sub" class="gate-sub">--</div>
-            </div>
-            <div class="gate-box">
-              <div class="gate-title"><span>4. 上漲引擎點火了嗎？(KD+MACD)</span><span id="g4-icon">--</span></div>
-              <div id="g4-main" class="gate-main">--</div>
-              <div id="g4-sub" class="gate-sub">--</div>
-            </div>
-          </div>
-          <div id="d-advice" class="advice-banner"></div>
-        </details>
-      </div>
-
-      <!-- Card 2: K-Line with Automatic Buy/Sell Arrows -->
-      <div id="chart-card" class="card">
-        <div class="chart-toolbar">
+      <!-- 【規格 6, 7, 8】我的持股 ＆ 模擬練習（實戰／模擬分流、動態保本鎖利、平倉戰績） -->
+      <section class="butler-card">
+        <div class="butler-header">
           <div>
-            <strong style="font-size:1.02rem;">📈 買賣點大圖表（自動標示 <span style="color:#fca5a5;">【買▲】</span> 與 <span style="color:#86efac;">【賣▼】</span>）</strong>
+            <strong style="font-size:1rem;">🔔 盤中 5 分鐘「持股賣出雷達」管家（實戰／模擬分流）</strong>
+            <span id="butler-summary" style="font-size:0.8rem; color:var(--muted); margin-left:8px;"></span>
           </div>
-          <div class="chart-controls">
-            <button data-zoom="20" class="zoom-pill">🔍 特大(20天)</button>
-            <button data-zoom="30" class="zoom-pill active">🔎 大圖(30天)</button>
-            <button data-zoom="45" class="zoom-pill">📅 雙月(45天)</button>
-            <button data-zoom="90" class="zoom-pill">🗓️ 半年中線(90天)</button>
-            <button id="btn-tall-chart" class="zoom-pill">⛶ 加高圖表</button>
-            <label style="font-size:0.8rem; color:var(--muted); cursor:pointer; display:flex; align-items:center; gap:4px; margin-left:4px;">
-              <input id="chk-extra-ma" type="checkbox" />
-              <span>輔助均線</span>
-            </label>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span id="real-month-pnl-badge" class="real-pnl-badge">📊 本月實戰損益：0 元</span>
+            <span id="cloud-mem-badge" style="font-size:0.75rem; font-weight:700; padding:4px 10px; border-radius:999px; background:rgba(148,163,184,0.15); color:#cbd5e1; border:1px solid rgba(148,163,184,0.3);">☁️ 檢查記憶庫...</span>
+            <button id="btn-line-push" class="btn btn-success" style="padding:5px 11px; font-size:0.8rem;">📲 傳送日報到 LINE</button>
           </div>
         </div>
-
-        <div id="chart-guide-banner" style="font-size:0.82rem; background:rgba(59,130,246,0.12); border-radius:7px; padding:7px 11px; margin-bottom:8px; color:#dbeafe;">
-          👉 <b>3 秒無腦看圖法：</b>只要看中間那條 <b style="color:#60a5fa;">━━ 藍色線（月線）</b> 就好！股價站上藍線出現 <b style="color:#fca5a5;">【買▲】</b> 才是買點；跌到藍線下面出現 <b style="color:#86efac;">【賣▼】</b> 就賣出！
+        <div id="butler-body">
+          <div class="butler-empty">
+            💡 你目前還沒有登記任何股票。在下方點選任一檔股票，按 <b>「➕ 登記買進 / 模擬練習」</b>，盤中每 5 分鐘就會自動幫你盯緊停損、保本與移動鎖利！
+          </div>
         </div>
-
-        <div id="hover-readout" class="hover-readout">滑鼠移到圖表上可看每一天的價格</div>
-
-        <div class="svg-wrap">
-          <svg id="kline-svg" viewBox="0 0 780 460" style="width:100%; display:block; user-select:none; touch-action:pan-y;"></svg>
-        </div>
-
-        <details style="margin-top:10px;">
-          <summary style="cursor:pointer; font-size:0.84rem; color:#93c5fd; font-weight:600;">👀 展開偷看：最近 6 天大戶（投信＆外資）每天買賣幾張？</summary>
-          <table class="inst-table">
-            <thead>
-              <tr>
-                <th>日期</th>
-                <th>投信買賣（張）</th>
-                <th>外資買賣（張）</th>
-                <th>白話解讀</th>
-              </tr>
-            </thead>
-            <tbody id="inst-tbody"></tbody>
-          </table>
+        <details id="closed-trades-details" style="margin-top:10px; display:none;">
+          <summary style="cursor:pointer; font-size:0.8rem; color:#93c5fd; font-weight:700;">
+            📜 展開檢視：近期已平倉交易紀錄（實戰與模擬分開統計）
+          </summary>
+          <div id="closed-trades-list" class="closed-trades-list"></div>
         </details>
+      </section>
+    </div>
+
+    <main class="layout">
+      <!-- 左欄：選股清單 ＋ 細分題材篩選 -->
+      <section class="card">
+        <div class="horizon-switch">
+          <button id="btn-mode-short" class="horizon-btn active" data-horizon="short" type="button">
+            <span class="hb-title">🏃 短波段模式</span>
+            <span class="hb-sub">看藍色 20MA · 抱 2～6 週</span>
+          </button>
+          <button id="btn-mode-mid" class="horizon-btn" data-horizon="mid" type="button">
+            <span class="hb-title">🐢 中線大波段</span>
+            <span class="hb-sub">看紫色 60MA · 抱 2～6 個月</span>
+          </button>
+        </div>
+
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <strong id="list-heading" style="font-size:0.98rem;">🏃 短波段清單（守20日月線）</strong>
+          <span id="list-count" style="font-size:0.8rem; color:var(--muted);">載入中...</span>
+        </div>
+
+        <div class="filter-tabs">
+          <button data-tab="sop_buy" class="tab-pill active">🟢 現在可買清單</button>
+          <button data-tab="power_green" class="tab-pill">⭐ 雙引擎強力綠燈</button>
+          <button data-tab="whale_lock" class="tab-pill">🐋 投信重金包場</button>
+          <button data-tab="all" class="tab-pill">🔥 大戶正在買</button>
+          <button data-tab="wait_pullback" class="tab-pill">🟡 漲太高(等降價)</button>
+          <button data-tab="watchlist" class="tab-pill">⭐ 自選 ＆ 持股</button>
+        </div>
+
+        <!-- 【規格 3】依細分題材族群篩選按鈕／選單 -->
+        <div class="sector-filter-bar">
+          <label for="screener-sector-select" style="font-size:0.78rem; color:#93c5fd; font-weight:700; white-space:nowrap;">🏷️ 細分題材：</label>
+          <select id="screener-sector-select" class="dark-select">
+            <option value="ALL">全部題材族群</option>
+          </select>
+        </div>
+
+        <div class="sub-filter">
+          <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+            <input id="chk-fund" type="checkbox" checked />
+            <span>自動避開賠錢/衰退的地雷公司（證交法申報期容錯）</span>
+          </label>
+        </div>
+
+        <div id="stock-list" class="stock-list">
+          <div style="padding:24px; text-align:center; color:var(--muted);">正在掃描上市＋上櫃近 2,000 檔股票，首次載入約需 5～10 秒...</div>
+        </div>
+      </section>
+
+      <!-- 右欄：紅綠燈行動卡 ＋ 無遮擋 K 線圖（含 R1/R2/S1/S2）＋ 結構費波那契 ＋ 投資先生合法委託試算 -->
+      <section class="detail-stack" id="detail-pane">
+        <!-- Card 1: 紅綠燈決策與登記持股 -->
+        <div class="card">
+          <div id="d-top-alerts" class="detail-top-alerts"></div>
+          <div class="stock-header">
+            <div class="sh-left">
+              <h2>
+                <span id="d-title">--</span>
+                <span id="d-market" class="market-tag">--</span>
+                <span id="d-sector-badge" class="badge badge-sector" style="display:none;">--</span>
+                <button id="btn-star" class="btn" style="padding:4px 10px; font-size:0.8rem;">☆ 收藏自選</button>
+              </h2>
+              <div id="d-sub" style="font-size:0.82rem; color:var(--muted); margin-top:4px;">請從左側點選股票，或由上方搜尋任意股號</div>
+            </div>
+            <div class="sh-price-box">
+              <div id="d-price" class="sh-price-big">--</div>
+              <div id="d-change" style="font-size:0.88rem; font-weight:600;">--</div>
+            </div>
+          </div>
+
+          <div id="traffic-box" class="traffic-box">
+            <div class="tl-header">
+              <div id="tl-headline" class="tl-headline">🚦 請點選左邊任一檔股票</div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button id="btn-open-sim" class="btn btn-success">➕ 登記買進 / 模擬練習（盤中雷達盯賣點）</button>
+                <button id="btn-remove-pos" class="btn btn-danger" style="display:none;">💰 平倉結算 / 移除</button>
+              </div>
+            </div>
+            <div id="tl-reason" class="tl-reason">點選後，系統會直接給出「元大投資先生 App 可直接照抄輸入」的合法 Tick 買進限價與停損條件單價！</div>
+
+            <div class="tl-prices">
+              <div class="tl-pbox">
+                <div id="tl-p1-label" class="tl-plabel">📥 投資先生・建議買進限價</div>
+                <div id="tl-p1-val" class="tl-pval">--</div>
+                <div id="tl-p1-sub" class="tl-psub">--</div>
+              </div>
+              <div class="tl-pbox">
+                <div id="tl-p2-label" class="tl-plabel">🛑 條件單停損觸發 ／ 委託限價</div>
+                <div id="tl-p2-val" class="tl-pval down">--</div>
+                <div id="tl-p2-sub" class="tl-psub">--</div>
+              </div>
+              <div class="tl-pbox">
+                <div id="tl-p3-label" class="tl-plabel">🎯 2倍風報比目標價</div>
+                <div id="tl-p3-val" class="tl-pval up">--</div>
+                <div id="tl-p3-sub" class="tl-psub">--</div>
+              </div>
+            </div>
+
+            <!-- 登記持股抽屜（明確區分 [模擬練習(預設)] vs [實戰持股]） -->
+            <div id="sim-drawer" class="sim-drawer">
+              <div style="font-weight:700; font-size:0.9rem; margin-bottom:8px; color:#93c5fd;">
+                📝 登記到「盤中 5 分鐘持股賣出雷達」（支援模擬練習與真錢實戰分流統計）
+              </div>
+              <div class="sim-mode-toggle">
+                <label class="sim-mode-option">
+                  <input type="radio" name="sim-trade-type" id="sim-type-paper" value="sim" checked />
+                  <span>🧪 <b>[模擬練習]</b>（預設・不佔實戰額度與熔斷）</span>
+                </label>
+                <label class="sim-mode-option">
+                  <input type="radio" name="sim-trade-type" id="sim-type-real" value="real" />
+                  <span>💰 <b>[實戰持股]</b>（真錢下單・啟用同題材防重壓與連虧熔斷保護）</span>
+                </label>
+              </div>
+              <div id="sim-concentration-warn" class="concentration-warn" style="display:none;"></div>
+              <div class="calc-grid" style="margin-top:10px;">
+                <div class="field">
+                  <label>我的買進成交價 (元)</label>
+                  <input id="sim-buy" type="number" step="0.01" />
+                </div>
+                <div class="field">
+                  <label>買進股數 (零股/整張皆可)</label>
+                  <input id="sim-shares" type="number" step="1" value="100" />
+                </div>
+                <div class="field">
+                  <label>🛑 停損觸發價 (對齊Tick)</label>
+                  <input id="sim-stop" type="number" step="0.01" />
+                </div>
+                <div class="field">
+                  <label>🎯 2倍目標停利價 (對齊Tick)</label>
+                  <input id="sim-target" type="number" step="0.01" />
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                  <label>🧭 操作週期</label>
+                  <select id="sim-horizon" class="dark-select" style="width:100%;">
+                    <option value="short">🏃 短波段（抱 2～6 週：守前波低點與藍色 20MA 月線）</option>
+                    <option value="mid">🐢 中線大波段（抱 2～6 個月：守紫色 60MA 季線生命線）</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
+                <button id="btn-cancel-sim" class="btn" type="button">取消</button>
+                <button id="btn-save-sim" class="btn btn-primary" type="button">✅ 確定加入盤中賣出雷達</button>
+              </div>
+            </div>
+          </div>
+
+          <details style="margin-top:12px;">
+            <summary style="cursor:pointer; font-size:0.84rem; color:#93c5fd; font-weight:600;">
+              🔍 點我看原因：四大策略白話體檢表（籌碼・財報・均線斜率・三竹KD+MACD）
+            </summary>
+            <div class="gates-grid">
+              <div class="gate-box">
+                <div class="gate-title"><span>1. 大戶有沒有重金包場？</span><span id="g1-icon">--</span></div>
+                <div id="g1-main" class="gate-main">--</div>
+                <div id="g1-sub" class="gate-sub">--</div>
+              </div>
+              <div class="gate-box">
+                <div class="gate-title"><span>2. 公司有沒有賺錢？</span><span id="g2-icon">--</span></div>
+                <div id="g2-main" class="gate-main">--</div>
+                <div id="g2-sub" class="gate-sub">--</div>
+              </div>
+              <div class="gate-box">
+                <div class="gate-title"><span>3. 起漲線斜率與量能</span><span id="g3-icon">--</span></div>
+                <div id="g3-main" class="gate-main">--</div>
+                <div id="g3-sub" class="gate-sub">--</div>
+              </div>
+              <div class="gate-box">
+                <div class="gate-title"><span>4. 三竹遞迴 KD ＋ MACD 共振</span><span id="g4-icon">--</span></div>
+                <div id="g4-main" class="gate-main">--</div>
+                <div id="g4-sub" class="gate-sub">--</div>
+              </div>
+            </div>
+            <div id="d-advice" class="advice-banner"></div>
+          </details>
+        </div>
+
+        <!-- Card 2: 【規格 2】純淨日 K 線圖（紅虛線 R1/R2、綠虛線 S1/S2）＋ 正下方垂直文件流支撐壓力與費波那契卡（嚴禁浮動覆蓋） -->
+        <div id="chart-card" class="card chart-vertical-flow">
+          <div class="chart-toolbar">
+            <div>
+              <strong style="font-size:1.02rem;">📈 日 K 線與結構支撐壓力圖（<span style="color:#fca5a5;">紅虛線 R1/R2 壓力</span> · <span style="color:#86efac;">綠虛線 S1/S2 支撐</span>）</strong>
+            </div>
+            <div class="chart-controls">
+              <button data-zoom="20" class="zoom-pill">🔍 20天</button>
+              <button data-zoom="30" class="zoom-pill active">🔎 30天</button>
+              <button data-zoom="60" class="zoom-pill">📅 60天(全結構)</button>
+              <button data-zoom="90" class="zoom-pill">🗓️ 90天</button>
+              <button id="btn-tall-chart" class="zoom-pill">⛶ 加高圖表</button>
+              <label style="font-size:0.8rem; color:var(--muted); cursor:pointer; display:flex; align-items:center; gap:4px; margin-left:4px;">
+                <input id="chk-extra-ma" type="checkbox" checked />
+                <span>5/60MA</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="hover-readout" class="hover-readout">滑鼠或手指滑動圖表可查每日開高低收、均線與三竹 KD</div>
+
+          <!-- 純淨 SVG 容器：絕無任何浮動遮擋層 -->
+          <div class="svg-wrap">
+            <svg id="kline-svg" viewBox="0 0 780 460" style="width:100%; display:block; user-select:none; touch-action:pan-y;"></svg>
+          </div>
+
+          <!-- 嚴格位於圖表容器正下方（標準垂直排版流）之技術訊號、壓力支撐與費波那契參考區 -->
+          <div id="chart-below-panel" class="chart-below-panel">
+            <div id="chart-guide-banner" class="chart-guide-banner">
+              👉 <b>看圖口訣：</b>紅虛線為前高天花板壓力（R1/R2，空間 &lt;3% 勿追高），綠虛線為地板支撐（S1/S2）；站穩上揚藍色 20MA 才是順風買點！
+            </div>
+            <div id="structure-fib-panel" class="structure-fib-panel"></div>
+          </div>
+
+          <details style="margin-top:10px;">
+            <summary style="cursor:pointer; font-size:0.84rem; color:#93c5fd; font-weight:600;">👀 展開檢視：最近 6 天三大法人（投信＆外資）買賣超明細（單位：張）</summary>
+            <table class="inst-table">
+              <thead>
+                <tr>
+                  <th>日期</th>
+                  <th>投信買賣（張）</th>
+                  <th>外資買賣（張）</th>
+                  <th>白話解讀</th>
+                </tr>
+              </thead>
+              <tbody id="inst-tbody"></tbody>
+            </table>
+          </details>
+        </div>
+
+        <!-- Card 3: 【規格 1, 4, 5】個股試算明細 ＋ 元大「投資先生」App 可直接照抄委託價 -->
+        <div class="card">
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px;">
+            <strong style="font-size:0.98rem;">🧮 個股試算明細 ＆ 元大「投資先生」合法 Tick 委託價</strong>
+            <span id="calc-fee-badge" style="font-size:0.78rem; color:#86efac;">目前套用：電子零股 1 元低消（6折）</span>
+          </div>
+
+          <div id="calc-liquidity-warn" class="liquidity-warn-box" style="display:none;"></div>
+
+          <div class="calc-grid" style="grid-template-columns: repeat(2, 1fr);">
+            <div class="field">
+              <label>預計買進價格（自動對齊台股合法 Tick）</label>
+              <input id="c-entry" type="number" value="0" step="0.01" />
+            </div>
+            <div class="field">
+              <label>原始停損基準（前 20 日低點 × 0.985，自動向下取合法 Tick）</label>
+              <input id="c-stop" type="number" value="0" step="0.01" />
+            </div>
+          </div>
+
+          <!-- 投資先生可直接照抄輸入的三個合法 Tick 價格 -->
+          <div class="yuanta-order-strip">
+            <div class="yo-box">
+              <div class="yo-label">📱 投資先生・建議買進限價</div>
+              <div id="yo-buy-price" class="yo-val" style="color:#93c5fd;">--</div>
+              <div class="yo-sub">盤中零股 ROD 限價輸入</div>
+            </div>
+            <div class="yo-box">
+              <div class="yo-label">🛑 條件單・停損觸發價</div>
+              <div id="yo-stop-trigger" class="yo-val down">--</div>
+              <div class="yo-sub">前20日低×0.985 (floor Tick)</div>
+            </div>
+            <div class="yo-box">
+              <div class="yo-label">📉 條件單・停損賣出委託限價</div>
+              <div id="yo-stop-limit" class="yo-val down">--</div>
+              <div id="yo-limitdown-note" class="yo-sub">預留 2.5% 緩衝防急跌穿價不成交</div>
+            </div>
+          </div>
+
+          <div class="calc-results">
+            <div class="res-box">
+              <div class="res-label">👉 最終建議買進股數</div>
+              <div id="r-shares" class="res-val" style="color:#60a5fa;">--</div>
+              <div id="r-lots-hint" style="font-size:0.75rem; color:var(--muted);">--</div>
+            </div>
+            <div class="res-box">
+              <div class="res-label">💰 預估投入總額（含買進手續費）</div>
+              <div id="r-cost" class="res-val">--</div>
+              <div id="r-cost-pct" style="font-size:0.75rem; color:var(--muted);">--</div>
+            </div>
+            <div class="res-box">
+              <div class="res-label">🛡️ 觸及停損實際預估虧損</div>
+              <div id="r-max-loss" class="res-val down">--</div>
+              <div id="r-loss-pct" style="font-size:0.75rem; color:var(--muted);">已精確計入來回手續費與證交稅</div>
+            </div>
+            <div class="res-box">
+              <div class="res-label">🎯 2倍風報比合法目標價</div>
+              <div id="r-target" class="res-val up">--</div>
+              <div style="font-size:0.75rem; color:var(--muted);">已對齊台股合法 Tick</div>
+            </div>
+          </div>
+
+          <!-- 個股詳情底部連動近 7 日重訊與新聞快篩 -->
+          <div id="detail-news-quick" style="margin-top:12px;"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- =====================================================================
+       專區二：【規格 13】📰 時事新聞與官方重訊趨勢專區（零 AI、零費用、紅漲綠跌）
+       ===================================================================== -->
+  <div id="view-news" style="display:none;">
+    <div class="news-container">
+      <div class="card news-filter-card">
+        <div class="news-header-row">
+          <div>
+            <strong style="font-size:1.06rem;">📰 時事新聞與官方重訊趨勢專區（近 14 日同檔合併追蹤）</strong>
+            <div id="news-status-meta" style="font-size:0.8rem; color:var(--muted); margin-top:2px;">
+              串接證交所／櫃買中心官方每日重訊與免費公開財經 RSS · 台美股統一「紅漲綠跌」
+            </div>
+          </div>
+          <button id="btn-news-sync" type="button" class="btn btn-primary">🔄 立即同步最新重訊＆新聞</button>
+        </div>
+
+        <div class="news-controls-row">
+          <div class="pill-group" id="news-market-pills">
+            <button type="button" class="tab-pill active" data-nmarket="ALL">全部市場</button>
+            <button type="button" class="tab-pill" data-nmarket="TW">🇹🇼 台股</button>
+            <button type="button" class="tab-pill" data-nmarket="US">🇺🇸 美股</button>
+          </div>
+
+          <div class="pill-group" id="news-event-pills">
+            <button type="button" class="tab-pill active" data-nevent="ALL">全部事件</button>
+            <button type="button" class="tab-pill" data-nevent="mine">🚨 地雷警戒</button>
+            <button type="button" class="tab-pill" data-nevent="earnings">📈 營收財報</button>
+            <button type="button" class="tab-pill" data-nevent="catalyst">🤝 訂單法說</button>
+          </div>
+
+          <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
+            <select id="news-sector-select" class="dark-select">
+              <option value="ALL">🏷️ 全部細分題材</option>
+            </select>
+            <select id="news-sort-select" class="dark-select">
+              <option value="latest">🕒 依最新新聞時間</option>
+              <option value="heat">🔥 依近 7 日熱度篇數</option>
+              <option value="return_desc">📈 依話題至今漲幅 (高→低)</option>
+              <option value="return_asc">📉 依話題至今跌幅 (低→高)</option>
+            </select>
+          </div>
+        </div>
       </div>
 
-      <!-- Card 3: Individual Stock Custom Position Sizing Detail (Synced with Top Bar Formula) -->
-      <div class="card">
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px;">
-          <strong style="font-size:0.98rem;">🧮 個股試算明細：「建議買進股數計算器」（已含 max(0.6%, 40元) 來回稅費緩衝）</strong>
-          <span style="font-size:0.78rem; color:var(--muted);">與頂端倉位設定連動，亦可在此微調單一股票預計買進價／停損價試算</span>
+      <div id="news-cards-grid" class="news-cards-grid">
+        <div style="padding:28px; text-align:center; color:var(--muted);">正在載入官方重訊與時事新聞趨勢卡片...</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 【規格 13C】點擊新聞卡片展開之 K 線詳情視窗（嚴格垂直文件流：上半純淨 K 線圖，下半位階摘要與 14 日新聞重訊時間軸，零遮擋） -->
+  <div id="news-detail-modal" class="news-modal-backdrop" style="display:none;">
+    <div class="news-modal-dialog">
+      <div class="news-modal-header">
+        <div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <strong id="nm-title" style="font-size:1.2rem; color:#ffffff;">--</strong>
+            <span id="nm-code-tag" class="news-code-badge">--</span>
+            <span id="nm-sector-tag" class="badge badge-sector">--</span>
+          </div>
+          <div id="nm-sub" style="font-size:0.8rem; color:var(--muted); margin-top:2px;">--</div>
+        </div>
+        <button id="btn-close-news-modal" type="button" class="btn">✕ 關閉</button>
+      </div>
+
+      <!-- 嚴格垂直文件流容器（flex-direction: column）：圖表在上、技術位階與新聞時間軸在正下方，絕不覆蓋遮擋 K 線 -->
+      <div class="news-modal-vertical-body">
+        <!-- 1. 上半部純淨圖表區 -->
+        <div class="news-pure-chart-box">
+          <div id="nm-hover-readout" class="hover-readout">滑鼠或手指滑動檢視日 K 線（紅漲綠跌 · 5/20/60MA · R1/R2 壓力 · S1/S2 支撐）</div>
+          <div class="svg-wrap">
+            <svg id="news-kline-svg" viewBox="0 0 760 420" style="width:100%; display:block; user-select:none; touch-action:pan-y;"></svg>
+          </div>
         </div>
 
-        <div class="calc-grid" style="grid-template-columns: repeat(2, 1fr);">
-          <div class="field">
-            <label>預計買進價格（預設帶入最新收盤價）</label>
-            <input id="c-entry" type="number" value="0" step="0.5" />
-          </div>
-          <div class="field">
-            <label>建議停損價格（預設帶入前波20日低點 × 0.985）</label>
-            <input id="c-stop" type="number" value="0" step="0.5" />
-          </div>
-        </div>
+        <!-- 2. 下半部資訊區（嚴格置於圖表正下方） -->
+        <div id="nm-tech-summary" class="nm-tech-summary"></div>
 
-        <div class="calc-results">
-          <div class="res-box">
-            <div class="res-label">👉 最終建議買進（整張＋零股）</div>
-            <div id="r-shares" class="res-val" style="color:#60a5fa;">--</div>
-            <div id="r-lots-hint" style="font-size:0.75rem; color:var(--muted);">--</div>
-          </div>
-          <div class="res-box">
-            <div class="res-label">💰 預估投入金額</div>
-            <div id="r-cost" class="res-val">--</div>
-            <div id="r-cost-pct" style="font-size:0.75rem; color:var(--muted);">受單檔最高資金上限控管</div>
-          </div>
-          <div class="res-box">
-            <div class="res-label">🛡️ 觸及停損實際預估虧損</div>
-            <div id="r-max-loss" class="res-val down">--</div>
-            <div id="r-loss-pct" style="font-size:0.75rem; color:var(--muted);">已含約 0.6% 來回手續費與證交稅</div>
-          </div>
-          <div class="res-box">
-            <div class="res-label">🎯 2倍風報比參考目標價</div>
-            <div id="r-target" class="res-val up">--</div>
-            <div style="font-size:0.75rem; color:var(--muted);">獲利期望值 ≥ 停損風險 2 倍</div>
-          </div>
+        <div class="nm-timeline-box">
+          <strong style="font-size:0.95rem; display:block; margin-bottom:8px;">🕒 近 14 日時事新聞與官方重訊時間軸（點擊標題另開新分頁閱讀原文）</strong>
+          <div id="nm-timeline-list" class="nm-timeline-list"></div>
         </div>
       </div>
-    </section>
-  </main>
+    </div>
+  </div>
 
-  <script src="/app.js"></script>
+  <!-- 平倉結算對話框（精確記錄實戰／模擬已實現損益） -->
+  <div id="settle-modal" class="news-modal-backdrop" style="display:none;">
+    <div class="pin-card" style="max-width:420px; text-align:left;">
+      <h3 id="settle-title" style="margin:0 0 8px; font-size:1.05rem;">💰 持股平倉結算</h3>
+      <p id="settle-desc" style="margin:0 0 12px; font-size:0.82rem; color:var(--muted);"></p>
+      <div class="field">
+        <label>實際賣出成交價（元）</label>
+        <input id="settle-sell-price" type="number" step="0.01" />
+      </div>
+      <div id="settle-preview" style="margin-top:8px; font-size:0.84rem; font-weight:700;"></div>
+      <div style="display:flex; justify-content:space-between; gap:8px; margin-top:14px; flex-wrap:wrap;">
+        <button id="btn-settle-delete-only" type="button" class="btn btn-danger" title="誤登移除，不記入平倉戰績">🗑️ 僅刪除(不記戰績)</button>
+        <div style="display:flex; gap:8px;">
+          <button id="btn-settle-cancel" type="button" class="btn">取消</button>
+          <button id="btn-settle-confirm" type="button" class="btn btn-primary">✅ 確認平倉結算</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
 </body>
 </html>
