@@ -971,11 +971,16 @@ function renderClosedTradesHistory() {
 
 function getLiveStockGrade(s) {
   const qn = state.twNewsQuickMap?.[s.code];
+  const marketBear = Boolean(
+    state.marketWeather?.taiex?.light === 'red' &&
+    state.marketWeather?.otc?.light === 'red'
+  );
   return computeStockGrade(s, {
     hasMine: Boolean(qn?.hasMine || s.hasMineNews),
     mineTitle: qn?.mineTitle || s.mineNewsTitle || '',
     dynVol: evaluateDynamicVolume(s),
-    strategyHorizon: state.strategyHorizon
+    strategyHorizon: state.strategyHorizon,
+    marketBear
   });
 }
 
@@ -1355,10 +1360,12 @@ function selectStock(s) {
     secBadge.style.display = 'inline-block';
   }
   const dGrade = getLiveStockGrade(s);
-  const rsText = Number.isFinite(Number(s.rs20ExcessPct))
-    ? (s.rs20ExcessPct >= 0 ? `強於大盤 +${s.rs20ExcessPct}%` : `落後大盤 ${s.rs20ExcessPct}%`)
+  const hasRs20 = s.rs20ExcessPct !== null && s.rs20ExcessPct !== undefined && Number.isFinite(Number(s.rs20ExcessPct));
+  const rsText = hasRs20
+    ? (Number(s.rs20ExcessPct) >= 0 ? `強於大盤 +${s.rs20ExcessPct}%` : `落後大盤 ${s.rs20ExcessPct}%`)
     : 'RS --';
-  const instShareText = Number.isFinite(Number(s.inst5dVolSharePct))
+  const hasInstShare = s.inst5dVolSharePct !== null && s.inst5dVolSharePct !== undefined && Number.isFinite(Number(s.inst5dVolSharePct));
+  const instShareText = hasInstShare
     ? `${s.inst5dVolSharePct}%`
     : '--';
   const vcpText = k.vcpTight

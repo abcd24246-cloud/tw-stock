@@ -998,7 +998,7 @@ async function fetchOtcIndexBars(forceRefresh = false) {
 // Fetch Dual Market Traffic Lights: 台灣加權指數 (^TWII) + 櫃買指數 (OTC) + 拉積盤警戒 + 隔夜美股三大指標
 export async function fetchMarketWeather(forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `market_weather_v3_${todayCompact}`;
+  const cacheKey = `market_weather_v4_${todayCompact}`;
   if (!forceRefresh) {
     const cached = await readJsonCache(cacheKey, 30 * 60 * 1000);
     if (cached) return cached;
@@ -1499,7 +1499,7 @@ export async function fetchStockKlineAndSignal(code, market = '', forceRefresh =
   const volBreakoutMult = Number(opts.volBreakoutMult) > 0 ? Number(opts.volBreakoutMult) : 1.2;
   const volClimaxMult = Number(opts.volClimaxMult) > 0 ? Number(opts.volClimaxMult) : 3.0;
   const todayCompact = formatYMD(new Date()).compact;
-  const cacheKey = `kline_v6_adj1y_${code}_${todayCompact}`;
+  const cacheKey = `kline_v7_adj1y_${code}_${todayCompact}`;
   if (!forceRefresh && volBreakoutMult === 1.2 && volClimaxMult === 3.0) {
     const cached = await readJsonCache(cacheKey, 45 * 60 * 1000);
     if (cached) return cached;
@@ -1850,7 +1850,7 @@ export function evaluateCircuitBreaker(closedTrades = [], singleBudget = 20000, 
 }
 
 // Enrich a stock with Sector tags, Whale Lock Ratio, Undercut Reversal, Disposal/Ex-Dividend Guards & Power Green flags
-function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}, taiexRet20Pct = null, twNewsQuickMap = {}) {
+function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}, taiexRet20Pct = null, twNewsQuickMap = {}, marketBear = false) {
   const sectorInfo = resolveStockSector(s.code, s.industry, s.market);
   s.sector = sectorInfo.primary;
   s.secondarySectors = sectorInfo.secondary;
@@ -1990,7 +1990,7 @@ function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}, taiexR
   s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
 
   // v4.2：A / B / C 綜合量化評級（不更動既有 all3GatesPass / powerGreen 布林值）
-  s.gradeInfo = computeStockGrade(s, { hasMine: s.hasMineNews, mineTitle: s.mineNewsTitle });
+  s.gradeInfo = computeStockGrade(s, { hasMine: s.hasMineNews, mineTitle: s.mineNewsTitle, marketBear });
   return s;
 }
 
@@ -2280,7 +2280,7 @@ export async function buildScreenerData(forceRefresh = false) {
   const todayCompact = formatYMD(new Date()).compact;
   for (const stock of topPool) {
     if (!forceRefresh) {
-      const cached = await readJsonCache(`kline_v6_adj1y_${stock.code}_${todayCompact}`, 45 * 60 * 1000);
+      const cached = await readJsonCache(`kline_v7_adj1y_${stock.code}_${todayCompact}`, 45 * 60 * 1000);
       if (cached) {
         stock.kline = cached;
         continue;
@@ -2307,6 +2307,7 @@ export async function buildScreenerData(forceRefresh = false) {
   const cachedNews = await readCloudNewsCache(false).catch(() => null);
   const twNewsQuickMap = cachedNews?.twQuickMap || {};
   const taiexRet20Pct = marketWeather?.taiex?.ret20Pct ?? null;
+  const marketBear = Boolean(marketWeather?.taiex?.light === 'red' && marketWeather?.otc?.light === 'red');
 
   const seen = new Set();
   const finalStocks = [];
@@ -2314,7 +2315,7 @@ export async function buildScreenerData(forceRefresh = false) {
     if (seen.has(s.code)) continue;
     seen.add(s.code);
 
-    enrichStockStrategyMetrics(s, restrictedMap, exDivMap, taiexRet20Pct, twNewsQuickMap);
+    enrichStockStrategyMetrics(s, restrictedMap, exDivMap, taiexRet20Pct, twNewsQuickMap, marketBear);
     const sig = s.kline.signalType;
     const eng = s.kline.engineStatus;
     const gate2Pass = /^00/.test(s.code) || s.fundamentalPass;
@@ -2419,6 +2420,7 @@ export async function getSingleStockDetail(code) {
   const cachedNews = await readCloudNewsCache(false).catch(() => null);
   const twNewsQuickMap = cachedNews?.twQuickMap || {};
   const taiexRet20Pct = universe?.marketWeather?.taiex?.ret20Pct ?? null;
-  enrichStockStrategyMetrics(base, universe.restrictedMap, universe.exDivMap, taiexRet20Pct, twNewsQuickMap);
+  const marketBear = Boolean(universe?.marketWeather?.taiex?.light === 'red' && universe?.marketWeather?.otc?.light === 'red');
+  enrichStockStrategyMetrics(base, universe.restrictedMap, universe.exDivMap, taiexRet20Pct, twNewsQuickMap, marketBear);
   return base;
 }

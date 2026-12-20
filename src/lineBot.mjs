@@ -533,6 +533,19 @@ export function formatSingleStockLineMsg(s, marketWeather = null, singleBudget =
     : '';
   const liqWarn = k.oddLotLowLiquidity ? `\n${k.oddLotLiquidityWarning}` : '';
   const exDivWarn = s.exDividendWarning ? `\n${s.exDividendWarning}` : '';
+  const mineWarn = s.hasMineNews
+    ? `\n🚨 近14日重訊／新聞地雷：${s.mineNewsTitle || '請至新聞專區查閱'}`
+    : '';
+
+  const marketBear = Boolean(marketWeather?.taiex?.light === 'red' && marketWeather?.otc?.light === 'red');
+  const gradeInfo = computeStockGrade(s, { hasMine: Boolean(s.hasMineNews), marketBear });
+  const quantTags = [
+    k.trendAligned60 ? '👑季線多頭' : '',
+    k.vcpTight ? '🎯VCP縮口' : '',
+    s.rsStrong && Number.isFinite(Number(s.rs20ExcessPct)) ? `💪強於大盤+${s.rs20ExcessPct}%` : '',
+    s.instAccumStrong && Number.isFinite(Number(s.inst5dVolSharePct)) ? `🏦法人吃貨${s.inst5dVolSharePct}%` : '',
+    k.breakout20High ? '🚀創20日新高' : ''
+  ].filter(Boolean).join('・');
 
   const mktHeader = marketWeather?.taiex
     ? `🏛️ 加權 ${marketWeather.taiex.lightLabel} ｜ 🏪 櫃買 ${marketWeather.otc?.lightLabel || '--'}` +
@@ -542,8 +555,9 @@ export function formatSingleStockLineMsg(s, marketWeather = null, singleBudget =
   return [
     ...(mktHeader ? [mktHeader, `━━━━━━━━━━━━━━`] : []),
     `📊 ${s.code} ${s.name} [${s.sector || s.industry || '一般'}]`,
+    `[${gradeInfo.badgeLabel} ${gradeInfo.score}分]${quantTags ? ` ${quantTags}` : ''}`,
     `現價：${fmtNum(k.close)} 元 (${sign}${k.changePct.toFixed(2)}%)`,
-    `${light}${liqWarn}${exDivWarn}`,
+    `${light}${mineWarn}${liqWarn}${exDivWarn}`,
     `━━━━━━━━━━━━━━`,
     guide,
     `━━━━━━━━━━━━━━`,
@@ -635,11 +649,12 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
   // Section 2: 今日綠燈精選（已自動排除處置股、全額交割股與近 14 日重訊／新聞地雷股）
   const cachedNews = await readCloudNewsCache(false).catch(() => null);
   const twQuickMap = cachedNews?.twQuickMap || {};
+  const marketBear = Boolean(tx.light === 'red' && ot.light === 'red');
   const greenList = universe.stocks
     .filter(s => Boolean(s.all3GatesPass) && !s.isRestricted && !Boolean(twQuickMap[s.code]?.hasMine || s.hasMineNews))
     .map(s => ({
       stock: s,
-      gradeInfo: computeStockGrade(s, { hasMine: Boolean(twQuickMap[s.code]?.hasMine || s.hasMineNews) })
+      gradeInfo: computeStockGrade(s, { hasMine: Boolean(twQuickMap[s.code]?.hasMine || s.hasMineNews), marketBear })
     }))
     .sort((a, b) => (b.gradeInfo.priority - a.gradeInfo.priority)
       || (b.gradeInfo.score - a.gradeInfo.score)

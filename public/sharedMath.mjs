@@ -497,7 +497,7 @@ export function computeDynamicDefense(position, currentPrice, bars = []) {
 /**
  * v4.2 前後端共用：A / B / C 綜合量化評級（零 AI、純數據與風控規則）
  * @param {object} stock - 個股物件（含 kline、rs20ExcessPct、inst5dVolSharePct、hasMineNews 等）
- * @param {object} [options] - { hasMine, mineTitle, dynVol, strategyHorizon }
+ * @param {object} [options] - { hasMine, mineTitle, dynVol, strategyHorizon, marketBear }
  */
 export function computeStockGrade(stock, options = {}) {
   const k = stock?.kline || {};
@@ -505,8 +505,16 @@ export function computeStockGrade(stock, options = {}) {
   const climaxWarning = Boolean(options.dynVol ? options.dynVol.climaxWarning : k.climaxWarning);
   const oddLotLowLiquidity = Boolean(options.dynVol ? options.dynVol.oddLotLowLiquidity : k.oddLotLowLiquidity);
   const nearResistance = Boolean(k.structure?.nearResistanceWarning);
-  const stopRiskPct = Number.isFinite(Number(k.stopRiskPct)) ? Number(k.stopRiskPct) : 0;
-  const stopRiskHigh = stopRiskPct > 8;
+  const strategyHorizon = options.strategyHorizon === 'mid' ? 'mid' : 'short';
+  const marketBear = Boolean(options.marketBear);
+
+  let stopRiskPct = Number.isFinite(Number(k.stopRiskPct)) ? Number(k.stopRiskPct) : 0;
+  if (strategyHorizon === 'mid' && Number(k.close) > 0 && Number(k.midStopLoss) > 0) {
+    stopRiskPct = +(((Number(k.close) - Number(k.midStopLoss)) / Number(k.close)) * 100).toFixed(2);
+  }
+  const maxSafeStopPct = strategyHorizon === 'mid' ? 10 : 8;
+  const gradeAStopPct = strategyHorizon === 'mid' ? 8 : 6.5;
+  const stopRiskHigh = stopRiskPct > maxSafeStopPct;
 
   const avoidReasons = [];
   if (stock?.isRestricted) avoidReasons.push('處置/全額交割');
@@ -515,25 +523,26 @@ export function computeStockGrade(stock, options = {}) {
   if (climaxWarning) avoidReasons.push('3倍爆量過熱');
   if (nearResistance) avoidReasons.push('逼近前高壓力');
 
-  const strategyHorizon = options.strategyHorizon === 'mid' ? 'mid' : 'short';
   const basePass = Boolean(strategyHorizon === 'mid' ? stock?.midGreen : stock?.all3GatesPass);
   let rawScore = basePass ? 52 : 32;
 
   if (k.trendAligned60) rawScore += 12;
 
-  if (stopRiskPct > 0 && stopRiskPct <= 6) rawScore += 10;
-  else if (stopRiskPct > 0 && stopRiskPct <= 8) rawScore += 4;
+  if (stopRiskPct > 0 && stopRiskPct <= (strategyHorizon === 'mid' ? 7.5 : 6)) rawScore += 10;
+  else if (stopRiskPct > 0 && stopRiskPct <= maxSafeStopPct) rawScore += 4;
 
-  const rs20 = Number(stock?.rs20ExcessPct);
-  if (Number.isFinite(rs20)) {
+  const hasRs20 = stock?.rs20ExcessPct !== null && stock?.rs20ExcessPct !== undefined && Number.isFinite(Number(stock.rs20ExcessPct));
+  const rs20 = hasRs20 ? Number(stock.rs20ExcessPct) : null;
+  if (rs20 !== null) {
     if (rs20 >= 2) rawScore += 8;
     else if (rs20 > 0) rawScore += 4;
   }
 
   if (k.vcpTight) rawScore += 8;
 
-  const instShare = Number(stock?.inst5dVolSharePct);
-  if (Number.isFinite(instShare)) {
+  const hasInstShare = stock?.inst5dVolSharePct !== null && stock?.inst5dVolSharePct !== undefined && Number.isFinite(Number(stock.inst5dVolSharePct));
+  const instShare = hasInstShare ? Number(stock.inst5dVolSharePct) : null;
+  if (instShare !== null) {
     if (instShare >= 10) rawScore += 8;
     else if (instShare >= 5) rawScore += 4;
   }
@@ -560,12 +569,18 @@ export function computeStockGrade(stock, options = {}) {
     score >= 70 &&
     !oddLotLowLiquidity &&
     stopRiskPct > 0 &&
-    stopRiskPct <= 6.5 &&
-    (k.trendAligned60 || (Number.isFinite(rs20) && rs20 > 0) || k.vcpTight)
+    stopRiskPct <= gradeAStopPct &&
+    (k.trendAligned60 || (rs20 !== null && rs20 > 0) || k.vcpTight)
   ) {
-    grade = 'A';
-    priority = 3;
-    badgeLabel = '🟢 A級首選';
+    if (marketBear) {
+      grade = 'B';
+      priority = 2;
+      badgeLabel = '🟡 B級(大盤雙紅燈)';
+    } else {
+      grade = 'A';
+      priority = 3;
+      badgeLabel = '🟢 A級首選';
+    }
   }
 
   return {

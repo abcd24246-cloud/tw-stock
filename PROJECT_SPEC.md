@@ -206,16 +206,19 @@
    * **紅旗地雷（`avoidReasons`）**：處置／全額交割、近 14 日官方重訊／新聞地雷（`hasMine`）、停損距離 `> 8%`、3 倍爆量過熱（`climaxWarning`）、逼近前高壓力（`< 3%`）。任一觸發即扣分（每項 `-22` 分）並強制降級為 **`🔴 建議避開`（C 級，`priority: 1`）**。
    * **加分項**：`👑 季線多頭` `+12`、停損距離 `<= 6%` `+10`（`<= 8%` `+4`）、`RS` 超額強弱 `>= +2%` `+8`（`> 0%` `+4`）、`🎯 VCP 縮口` `+8`、5 日三大法人買超佔比 `>= 10%` `+8`（`>= 5%` `+4`）、`KD/MACD 共振` `+6`、`⚡ 破底翻` `+6`、`🚀 創20日新高` `+5`。
    * **扣分項**：零股流動性偏低（`500 <= MV5 < 2000 張`）`-8`、未來 7 日除權息 `-6`。
-   * **分級門檻**：無任何紅旗地雷且 `score >= 70`、流動性正常、停損距離 `<= 6.5%`、並具季線多頭／RS 正值／VCP 縮口任一條件者，評為 **`🟢 A級首選`（`priority: 3`）**；其餘無地雷者為 **`🟡 B級次選`（`priority: 2`）**。
+   * **分級門檻**：無任何紅旗地雷且 `score >= 70`、流動性正常、停損距離 `<= 6.5%`（中線模式 `<= 8.0%`，停損紅旗門檻中線為 `> 10%`、短線為 `> 8%`）、並具季線多頭／RS 正值／VCP 縮口任一條件者，評為 **`🟢 A級首選`（`priority: 3`）**；其餘無地雷者為 **`🟡 B級次選`（`priority: 2`）**。
+   * **大盤雙紅燈自動降級上限 B 級（`marketBear`）**：當台灣加權指數與櫃買指數（OTC）同時處於連 3 日破線且季線下彎之雙紅燈空頭時，原可達 A 級之標的強制降級上限為 **`🟡 B級(大盤雙紅燈)`**（`priority: 2`），防止逆大勢過度激進追價。
+   * **`null` 防誤判保護**：`rs20ExcessPct` 與 `inst5dVolSharePct` 嚴格檢查非 `null`/`undefined` 且 `Number.isFinite`，避免資料缺失時被 `Number(null) === 0` 誤算為 `0%`。
 
 2. **三大進階量化指標（`src/dataEngine.mjs`）**：
    * **VCP 波動收縮（`vcpTight`、`vcpRatio`、`atr5Pct`）**：計算不含當日突破棒之前 20 日真實波動率（`TR / Close × 100%`），比較近 5 日均波動 `atr5Pct` 與近 20 日均波動 `atr20Pct`；當 `vcpRatio <= 0.78`、`atr5Pct <= 4.2%`、收盤在 60 日高點 `85%` 以上且站穩上揚 `20MA` 時，標記 **`🎯 VCP縮口`**。
    * **大盤相對強弱 RS（`rs20ExcessPct`、`rsStrong`）**：`個股近 20 日漲幅 % - 加權指數近 20 日漲幅 %`；`>= +2.0%` 標記 **`💪 強於大盤 +X.X%`**。
    * **近 5 日三大法人吃貨佔比（`inst5dVolSharePct`、`instAccumStrong`）**：`(投信5日買超張數 + 外資5日買超張數) / 近5日總成交張數 × 100%`；買超為正且佔比 `>= 8.0%` 時標記 **`🏦 法人吃貨 X.X%`**。
+   * **快取版本防舊資料**：`market_weather_v4_*` 與 `kline_v7_adj1y_*` 確保升級後不讀取缺少 `ret20Pct`/`vcpTight` 之舊快取。
 
 3. **跨頁重訊地雷連動與自動排序（`src/dataEngine.mjs`、`src/lineBot.mjs`、`public/app.js`）**：
    * 選股引擎與單股查詢自動讀取雲端新聞快取 `twQuickMap`（非阻塞 `catch(() => null)`），標註 `hasMineNews` / `mineNewsTitle` 供評級降級與紅字警示。
-   * **LINE 收盤日報（`buildDailyReportText`）**：自動排除近 14 日有地雷重訊的個股，並依 `gradeInfo.priority` ➔ `gradeInfo.score` ➔ `powerGreen` 排序，標題前綴標示 `[A級 XX分]` 及 `🎯VCP縮口`／`💪強於大盤`／`🏦法人吃貨` 標籤。
+   * **LINE 收盤日報（`buildDailyReportText`）與單股指令查詢（`formatSingleStockLineMsg`）**：日報自動排除近 14 日有地雷重訊的個股並依 `gradeInfo.priority` ➔ `gradeInfo.score` ➔ `powerGreen` 排序；單股查詢同步顯示 **`[評級 分數]`**、量化標籤（`👑季線多頭`／`🎯VCP縮口`／`💪強於大盤`／`🏦法人吃貨`／`🚀創20日新高`）與近 14 日重訊地雷紅字警報。
    * **前端清單與詳情頁**：`sop_buy` 與 `power_green` 頁籤自動依 `A ➔ B ➔ C` 排序；右欄個股副標題同步顯示評級、RS、5 日法人吃貨佔比與 VCP 狀態。
 
 4. **🧸 新手極簡模式開關（`public/index.html`、`public/app.js`）**：
