@@ -116,8 +116,20 @@ function verifyCronSecret(req, url) {
 const cronJobStates = {
   'morning-check': { isRunning: false, runCount: 0, lastStartedAt: null, lastFinishedAt: null, lastResult: null, lastError: null },
   'check-holdings': { isRunning: false, runCount: 0, lastStartedAt: null, lastFinishedAt: null, lastResult: null, lastError: null },
-  'news-sync': { isRunning: false, runCount: 0, lastStartedAt: null, lastFinishedAt: null, lastResult: null, lastError: null }
+  'news-sync': { isRunning: false, runCount: 0, lastStartedAt: null, lastFinishedAt: null, lastResult: null, lastError: null },
+  'daily-push': { isRunning: false, runCount: 0, lastStartedAt: null, lastFinishedAt: null, lastResult: null, lastError: null }
 };
+
+async function runDailyPostMarketLinePush() {
+  const status = await getLineStatus();
+  if (!status.ready) {
+    return { ok: false, skipped: true, reason: 'LINE 尚未綁定完成' };
+  }
+  const universe = await buildScreenerData(true);
+  const text = await buildDailyReportText(universe);
+  await sendLinePush(text);
+  return { ok: true, pushedDate: universe.latestInstDate };
+}
 
 function triggerBackgroundCronJob(jobName, asyncWorker) {
   const st = cronJobStates[jobName];
@@ -192,6 +204,12 @@ function startInternalTaipeiScheduler() {
       internalScheduleMarks.newsSlot = slotKey;
       triggerBackgroundCronJob('news-sync', () => syncNewsTrendsData(true));
     }
+
+    // 4. 週一至週五 16:10 收盤 LINE 日報暨持股破月線檢查
+    if (tw.isWeekday && tw.hm === '16:10' && internalScheduleMarks.postMarketDate !== tw.date) {
+      internalScheduleMarks.postMarketDate = tw.date;
+      triggerBackgroundCronJob('daily-push', runDailyPostMarketLinePush);
+    }
   }, 45 * 1000).unref();
 }
 
@@ -253,6 +271,14 @@ export function createAppServer() {
             linePushSent: false // 嚴格遵守不發送 LINE 推播
           };
         });
+        return sendJson(res, 200, ack);
+      }
+
+      if (pathname === '/api/cron/daily-push' && req.method === 'GET') {
+        if (!verifyCronSecret(req, url)) {
+          return sendJson(res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
+        }
+        const ack = triggerBackgroundCronJob('daily-push', runDailyPostMarketLinePush);
         return sendJson(res, 200, ack);
       }
 

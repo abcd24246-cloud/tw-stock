@@ -15,7 +15,6 @@
 * **`src/lineBot.mjs`**：LINE Messaging API 推播與互動機器人。實作盤中 5 分鐘持股賣出雷達（`runIntradayHoldingsRadar`）、每日 08:30 美股重挫撤單警報（`runMorningUsCrashCheck`）、每日 16:10 收盤日報暨破月線（`20MA`）檢查、系統異常每日限報 1 次通報（`reportSystemErrorOncePerDay`），以及聊天室指令查股／帶預算試算。
 * **`src/server.mjs`**：Node.js 原生 HTTP 伺服器（預設 `0.0.0.0:3888`）。提供靜態資源、`APP_ACCESS_PIN` 簡易訪問密碼鎖、`CRON_SECRET` 驗證與 `< 1 秒` 非同步背景防逾時排程端點群（內建 `isRunning` 互斥鎖與台北時間常駐排程器）。
 * **`public/index.html`、`public/app.js`、`public/styles.css`**：手機優先深色介面（Dark Mode `#0f172a` / `#1e293b`），提供「🚦 台股紅綠燈選股」與「📰 時事新聞趨勢專區」雙分頁切換、無遮擋互動式日 K 線 SVG（疊加 5/20/60MA、成交量副圖、R1/R2 紅色虛線與 S1/S2 綠色虛線）及 `localStorage` 全參數自動記憶。
-* **`.github/workflows/daily-line-push.yml`**：週一至週五台北時間 `16:10` 自動喚醒雲端並觸發盤後收盤日報與持股破月線檢查。
 
 ---
 
@@ -151,7 +150,7 @@
 
 ## 六、`cron-job.org` 外部免費防休眠喚醒排程設定指南
 
-為避免免費雲端主機（Render Free Tier 閒置 15 分鐘休眠）錯過盤前與盤中監控，請至免費排程服務 **[cron-job.org](https://cron-job.org/)** 建立以下 **3 組 HTTP `GET` 排程**（時區請統一選擇 **`Asia/Taipei` (UTC+8)**；系統端點已實作 `< 1 秒` 非同步背景回傳，絕不觸發 30 秒逾時）：
+為避免免費雲端主機（Render Free Tier 閒置 15 分鐘休眠）錯過盤前、盤中與盤後監控，請至免費排程服務 **[cron-job.org](https://cron-job.org/)** 建立以下 **4 組 HTTP `GET` 排程**（時區請統一選擇 **`Asia/Taipei` (UTC+8)**；系統端點已實作 `< 1 秒` 非同步背景回傳，絕不觸發 30 秒逾時）：
 
 ### 排程 1：每日 08:30 美股隔夜重挫撤單警報
 * **URL**：`https://tw-stock-fygn.onrender.com/api/cron/morning-check?key=你的CRON_SECRET`
@@ -168,4 +167,7 @@
 * **執行時間（Asia/Taipei）**：每日 **`06:15`** 與 **`16:15`**（Cron 表達式：`15 6,16 * * *`）
 * **行為**：背景抓取最新 TWSE/TPEx 官方重訊與台美股財經 RSS、合併近 14 日卡片並寫入雲端快取；**此端點絕不發送 LINE 推播**，完整保留每月 200 則免費推播額度給關鍵買賣警報。
 
-*(註：每日 `16:10` 收盤日報與持股收盤破月線 `20MA` 檢查，已由專案內建 `.github/workflows/daily-line-push.yml` 自動執行；若設定了 `CRON_SECRET`，可於該 Workflow URL 同步加上 `?key=${{ secrets.CRON_SECRET }}`。)*
+### 排程 4：週一至週五 16:10 收盤 LINE 日報暨持股破月線檢查
+* **URL**：`https://tw-stock-fygn.onrender.com/api/cron/daily-push?key=你的CRON_SECRET`
+* **執行時間（Asia/Taipei）**：週一至週五（Mon–Fri）每天 **`16:10`**（Cron 表達式：`10 16 * * 1-5`）
+* **行為**：強制刷新當日最新收盤與三大法人籌碼，背景產出並發送收盤 LINE 日報（含雙大盤燈號、綠燈精選、持股動態防線與收盤跌破 `20MA` 檢查）。
