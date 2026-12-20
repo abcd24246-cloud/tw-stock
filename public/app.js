@@ -22,10 +22,12 @@ const LS_MAXPOS_PCT = 'tw_screener_maxpos_pct_v3';
 const LS_MONTHLY_LOSS_PCT = 'tw_screener_monthly_loss_pct_v1';
 const LS_ACCESS_PIN = 'tw_screener_access_pin';
 const LS_CB_DISMISSED = 'tw_screener_cb_dismissed_v1';
+const LS_ONLY_TREND60 = 'tw_screener_only_trend60_v1';
 
 const savedHorizon = localStorage.getItem('tw_screener_horizon') === 'mid' ? 'mid' : 'short';
 const savedBudgetMode = localStorage.getItem(LS_BUDGET_MODE) === 'account' ? 'account' : 'single';
 const savedFeeMode = localStorage.getItem(LS_FEE_MODE) === 'standard20' ? 'standard20' : 'discount1';
+const savedOnlyTrend60 = localStorage.getItem(LS_ONLY_TREND60) === '1';
 
 const state = {
   mainView: 'screener',        // 'screener' | 'news'
@@ -45,6 +47,7 @@ const state = {
   activeTab: 'sop_buy',
   selectedSector: 'ALL',
   onlyFundPass: true,
+  onlyTrend60: savedOnlyTrend60,
   showExtraMA: true,
   chartZoomDays: savedHorizon === 'mid' ? 90 : (window.innerWidth < 680 ? 20 : 30),
   tallChart: false,
@@ -837,21 +840,30 @@ function renderButler() {
     let boxCls = 'alert-hold';
     let statusHeadline = dyn.stageBadge;
 
+    const isAntiWhipsaw = p.defenseStyle === 'anti_whipsaw';
+    const breakMa20Warn = isAntiWhipsaw
+      ? Boolean(s?.kline?.breakMa20Consecutive2 || s?.kline?.breakMa20Deep3)
+      : (ma20 !== null && cur < ma20);
+
     if (cur <= dyn.baseStop) {
       boxCls = 'alert-sell';
       statusHeadline = `🛑 觸及停損警報（跌破 ${fmtNum(dyn.baseStop)} 元，委託限價 ${fmtNum(dyn.suggestedOrderLimit)} 元）`;
       alertCount++;
     } else if (dyn.stage === 'trailing' && cur <= dyn.suggestedDefensePrice) {
       boxCls = 'alert-profit';
-      statusHeadline = `💰 移動鎖利觸發！（自最高 ${fmtNum(dyn.highestPrice)} 回檔破 ${fmtNum(dyn.suggestedDefensePrice)} 元，建議收割）`;
+      statusHeadline = isAntiWhipsaw
+        ? `🌊 寬版移動鎖利觸發！（自最高 ${fmtNum(dyn.highestPrice)} 回檔破 ${fmtNum(dyn.suggestedDefensePrice)} 元，建議收割）`
+        : `💰 移動鎖利觸發！（自最高 ${fmtNum(dyn.highestPrice)} 回檔破 ${fmtNum(dyn.suggestedDefensePrice)} 元，建議收割）`;
       alertCount++;
-    } else if (cur >= dyn.targetPrice) {
+    } else if (!isAntiWhipsaw && cur >= dyn.targetPrice) {
       boxCls = 'alert-profit';
       statusHeadline = `🎯 達標 2 倍目標價（${fmtNum(dyn.targetPrice)} 元）！`;
       alertCount++;
-    } else if (ma20 !== null && cur < ma20) {
+    } else if (breakMa20Warn) {
       boxCls = 'alert-warn';
-      statusHeadline = `📉 現價低於月線（20MA=${fmtNum(ma20)}），波段轉弱留意防守價 ${fmtNum(dyn.suggestedDefensePrice)} 元`;
+      statusHeadline = isAntiWhipsaw
+        ? `📉 連2日破月線或破月線逾3%（防洗盤確認轉弱），留意防守價 ${fmtNum(dyn.suggestedDefensePrice)} 元`
+        : `📉 現價低於月線（20MA=${fmtNum(ma20)}），波段轉弱留意防守價 ${fmtNum(dyn.suggestedDefensePrice)} 元`;
     } else if (dyn.stage === 'trailing') {
       boxCls = 'alert-trail';
     }
@@ -860,6 +872,9 @@ function renderButler() {
     const modeTag = isSim
       ? `<span style="font-size:0.71rem; background:#334155; color:#cbd5e1; padding:1px 6px; border-radius:4px;">[模擬練習]</span>`
       : `<span style="font-size:0.71rem; background:rgba(239,68,68,0.22); color:#fecaca; border:1px solid #ef4444; padding:1px 6px; border-radius:4px; font-weight:800;">[實戰持股]</span>`;
+    const styleTag = isAntiWhipsaw
+      ? `<span style="font-size:0.71rem; background:rgba(14,165,233,0.2); color:#bae6fd; border:1px solid rgba(56,189,248,0.55); padding:1px 6px; border-radius:4px; font-weight:700;">[🌊寬版防洗盤]</span>`
+      : '';
     const sectorTag = (p.sector || s?.sector)
       ? `<span class="badge badge-sector">${escapeHtml(p.sector || s?.sector)}</span>`
       : '';
@@ -881,7 +896,7 @@ function renderButler() {
         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
           <div style="font-weight:800; font-size:0.95rem; display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
             <span>${escapeHtml(p.code)} ${escapeHtml(s?.name || p.name)}</span>
-            ${modeTag}${sectorTag}
+            ${modeTag}${styleTag}${sectorTag}
           </div>
           <button class="btn-close-pos btn" data-settle-id="${escapeHtml(p.id || '')}" data-settle-code="${escapeHtml(p.code)}" style="padding:2px 8px; font-size:0.74rem;">💰 平倉結算</button>
         </div>
@@ -973,6 +988,7 @@ function getFilteredStocks() {
     const dynVol = evaluateDynamicVolume(s);
     if (!dynVol.liquidityPass || dynVol.climaxExcluded) return false;
     if (checkFund && !s.fundamentalPass && !/^00/.test(s.code)) return false;
+    if (state.onlyTrend60 && tab !== 'watchlist' && !s.kline.trendAligned60) return false;
 
     if (tab === 'whale_lock') {
       return s.whaleLock === 'heavy' || s.whaleLock === 'mild' || (s.trustStreak >= 3 && s.trust5dSharePct >= 1.0);
@@ -1086,6 +1102,12 @@ function renderList() {
     }
     if (s.undercutReversal) {
       badges.push(`<span class="badge badge-undercut">⚡ 破底翻+法人買</span>`);
+    }
+    if (k.trendAligned60) {
+      badges.push(`<span class="badge badge-trend60">👑 季線多頭</span>`);
+    }
+    if (k.breakout20High) {
+      badges.push(`<span class="badge badge-breakout20">🚀 創20日新高</span>`);
     }
     if (s.whaleLabel) {
       badges.push(`<span class="badge badge-whale">${escapeHtml(s.whaleLabel)}</span>`);
@@ -1863,6 +1885,7 @@ function openSimDrawer() {
     el('sim-stop').value = held.stopPrice;
     el('sim-target').value = held.targetPrice;
     el('sim-horizon').value = held.horizon === 'mid' ? 'mid' : 'short';
+    if (el('sim-defense-style')) el('sim-defense-style').value = held.defenseStyle === 'anti_whipsaw' ? 'anti_whipsaw' : 'standard';
     if (held.isSim === false) el('sim-type-real').checked = true;
     else el('sim-type-paper').checked = true;
   } else {
@@ -1871,6 +1894,7 @@ function openSimDrawer() {
     el('sim-stop').value = yuanta.stopLossTrigger;
     el('sim-target').value = tl.targetPrice;
     el('sim-horizon').value = state.strategyHorizon;
+    if (el('sim-defense-style')) el('sim-defense-style').value = 'standard';
     el('sim-type-paper').checked = true; // 預設為模擬練習
   }
   checkRealConcentrationWarning(s);
@@ -1908,6 +1932,7 @@ async function saveSimPosition() {
     stopPrice: stopVal,
     targetPrice: targetVal,
     horizon: el('sim-horizon').value === 'mid' ? 'mid' : 'short',
+    defenseStyle: el('sim-defense-style')?.value === 'anti_whipsaw' ? 'anti_whipsaw' : 'standard',
     buyDate: new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10),
     isSim
   };
@@ -2508,6 +2533,16 @@ function init() {
     state.onlyFundPass = e.target.checked;
     renderList();
   });
+
+  const chkTrend60 = el('chk-trend60');
+  if (chkTrend60) {
+    chkTrend60.checked = state.onlyTrend60;
+    chkTrend60.addEventListener('change', (e) => {
+      state.onlyTrend60 = e.target.checked;
+      localStorage.setItem(LS_ONLY_TREND60, state.onlyTrend60 ? '1' : '0');
+      renderList();
+    });
+  }
 
   el('chk-extra-ma')?.addEventListener('change', (e) => {
     state.showExtraMA = e.target.checked;

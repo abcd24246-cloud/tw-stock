@@ -276,10 +276,14 @@ export async function runIntradayHoldingsRadar(opts = {}) {
         : (buyPrice + Math.max(buyPrice - baseStop, buyPrice * 0.03) * 2),
       'nearest'
     );
+    const isAntiWhipsaw = p.defenseStyle === 'anti_whipsaw';
     const maxGainPct = buyPrice > 0 ? ((nextHighest - buyPrice) / buyPrice) * 100 : 0;
-    const trailingStopPrice = roundToTaiwanTick(nextHighest * 0.96, 'floor');
+    const trailTriggerPct = isAntiWhipsaw ? 18.0 : 8.0;
+    const trailDropRatio = isAntiWhipsaw ? 0.92 : 0.96;
+    const trailDropLabel = isAntiWhipsaw ? '8%' : '4%';
+    const trailingStopPrice = roundToTaiwanTick(nextHighest * trailDropRatio, 'floor');
 
-    // 檢查三大盤中賣出觸發條件
+    // 檢查盤中賣出觸發條件（防洗盤寬版不因 2R 提前停利，讓大波段獲利奔跑）
     let signalKey = null;
     let signalTitle = '';
     let actionAdvice = '';
@@ -289,12 +293,12 @@ export async function runIntradayHoldingsRadar(opts = {}) {
       const limitSell = roundToTaiwanTick(q.price * 0.975, 'floor');
       signalTitle = '🛑 觸及停損';
       actionAdvice = `盤中價（${fmtNum(q.price)} 元）已觸及登記停損價（${fmtNum(baseStop)} 元），請立即於「投資先生」執行盤中零股停損賣出（參考委託限價 ${fmtNum(limitSell)} 元）！`;
-    } else if (maxGainPct >= 8.0 && q.price <= trailingStopPrice) {
+    } else if (maxGainPct >= trailTriggerPct && q.price <= trailingStopPrice) {
       signalKey = 'trailingStop';
       const limitSell = roundToTaiwanTick(q.price * 0.975, 'floor');
-      signalTitle = '💰 移動鎖利觸發';
-      actionAdvice = `持股自買進後最高曾漲至 ${fmtNum(nextHighest)} 元（+${maxGainPct.toFixed(1)}%），目前回檔逾 4% 跌破鎖利防線（${fmtNum(trailingStopPrice)} 元），建議獲利入袋（參考委託限價 ${fmtNum(limitSell)} 元）！`;
-    } else if (target2R > 0 && q.price >= target2R) {
+      signalTitle = isAntiWhipsaw ? '🌊 寬版移動鎖利觸發' : '💰 移動鎖利觸發';
+      actionAdvice = `持股自買進後最高曾漲至 ${fmtNum(nextHighest)} 元（+${maxGainPct.toFixed(1)}%），目前回檔逾 ${trailDropLabel} 跌破鎖利防線（${fmtNum(trailingStopPrice)} 元），建議獲利入袋（參考委託限價 ${fmtNum(limitSell)} 元）！`;
+    } else if (!isAntiWhipsaw && target2R > 0 && q.price >= target2R) {
       signalKey = 'takeProfit';
       signalTitle = '🎯 達標停利';
       actionAdvice = `盤中價（${fmtNum(q.price)} 元）已達 2 倍風報比目標價（${fmtNum(target2R)} 元），建議可分批停利收割一半，剩餘部位改用高點回檔 4% 移動鎖利！`;
@@ -586,9 +590,16 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
       const pSign = trail.pnlPct >= 0 ? '+' : '';
       let alertTitle = trail.stageBadge;
 
-      // 【規格 6】盤後破月線檢查：收盤跌破 20MA 發送趨勢轉弱提示（並記錄 breakMA20 防重複）
-      if (trail.ma20 !== null && cur < trail.ma20) {
-        alertTitle = `📉 收盤跌破月線（20MA=${fmtNum(trail.ma20)}），波段趨勢轉弱，建議次日評估出場`;
+      // 【規格 6 & v4.1】盤後破月線檢查（防洗盤寬版須連 2 日破月線或單日破月線逾 3% 才亮轉弱警示）
+      const isAntiWhipsaw = p.defenseStyle === 'anti_whipsaw';
+      const breakMa20Triggered = isAntiWhipsaw
+        ? Boolean(s?.kline?.breakMa20Consecutive2 || s?.kline?.breakMa20Deep3)
+        : (trail.ma20 !== null && cur < trail.ma20);
+
+      if (breakMa20Triggered) {
+        alertTitle = isAntiWhipsaw
+          ? `📉 連2日破月線或破月線逾3%（防洗盤確認轉弱），建議次日評估出場`
+          : `📉 收盤跌破月線（20MA=${fmtNum(trail.ma20)}），波段趨勢轉弱，建議次日評估出場`;
         if (!p.lastAlertRecord) p.lastAlertRecord = { stopLoss: '', takeProfit: '', trailingStop: '', breakMA20: '' };
         if (p.lastAlertRecord.breakMA20 !== priceDate) {
           p.lastAlertRecord.breakMA20 = priceDate;
@@ -598,7 +609,7 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
         alertTitle = `🛑 觸及停損警報！已跌破停損價 ${fmtNum(trail.baseStop)} 元`;
       } else if (trail.alertType === 'trailing_take_profit') {
         alertTitle = `💰 移動鎖利觸發！自高點 ${fmtNum(trail.highestPrice)} 回檔跌破 ${fmtNum(trail.effectiveStop)} 元`;
-      } else if (trail.alertType === 'target_hit') {
+      } else if (!isAntiWhipsaw && trail.alertType === 'target_hit') {
         alertTitle = `🎯 達標 2 倍目標價 ${fmtNum(trail.targetPrice)} 元！`;
       }
 
@@ -652,6 +663,8 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
         : (s.powerGreen ? '⭐強力綠燈 ' : '🟢 ');
       const tags = [
         s.sector || '',
+        k.trendAligned60 ? '👑季線多頭' : '',
+        k.breakout20High ? '🚀創20日新高' : '',
         s.undercutReversal ? '⚡破底翻+法人買' : '',
         k.climaxWarning ? '⚠️爆量過熱' : '',
         k.structure?.nearResistanceWarning ? `⚠️距前高${k.structure.resistanceRoomPct}%` : '',

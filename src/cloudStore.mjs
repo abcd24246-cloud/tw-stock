@@ -69,6 +69,7 @@ function normalizePositionItem(p) {
     stopPrice: Number(p.stopPrice) || 0,
     targetPrice: Number(p.targetPrice) || 0,
     horizon: p.horizon === 'mid' ? 'mid' : 'short',
+    defenseStyle: p.defenseStyle === 'anti_whipsaw' ? 'anti_whipsaw' : 'standard',
     buyDate: p.buyDate || new Date().toISOString().slice(0, 10),
     isSim: p.isSim !== false,
     lastQuotePrice: Number(p.lastQuotePrice) || null,

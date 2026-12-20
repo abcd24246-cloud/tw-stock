@@ -439,6 +439,7 @@ export function createAppServer() {
               stopPrice: Number(p.stopPrice) || 0,
               targetPrice: Number(p.targetPrice) || 0,
               horizon: p.horizon === 'mid' ? 'mid' : 'short',
+              defenseStyle: p.defenseStyle === 'anti_whipsaw' ? 'anti_whipsaw' : 'standard',
               buyDate: p.buyDate || getTaipeiNow().date,
               isSim,
               lastAlertRecord: p.lastAlertRecord || { stopLoss: '', takeProfit: '', trailingStop: '', breakMA20: '' }

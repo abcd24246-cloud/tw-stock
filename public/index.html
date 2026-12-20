@@ -232,6 +232,10 @@
             <input id="chk-fund" type="checkbox" checked />
             <span>自動避開賠錢/衰退的地雷公司（證交法申報期容錯）</span>
           </label>
+          <label style="cursor:pointer; display:flex; align-items:center; gap:6px;">
+            <input id="chk-trend60" type="checkbox" />
+            <span>只看「👑 季線多頭排列」順大勢股（10年回測勝率更穩）</span>
+          </label>
         </div>
 
         <div id="stock-list" class="stock-list">
@@ -326,6 +330,13 @@
                   <select id="sim-horizon" class="dark-select" style="width:100%;">
                     <option value="short">🏃 短波段（抱 2～6 週：守前波低點與藍色 20MA 月線）</option>
                     <option value="mid">🐢 中線大波段（抱 2～6 個月：守紫色 60MA 季線生命線）</option>
+                  </select>
+                </div>
+                <div class="field" style="grid-column: 1 / -1;">
+                  <label>🛡️ 出場防守風格</label>
+                  <select id="sim-defense-style" class="dark-select" style="width:100%;">
+                    <option value="standard">⚡ 標準短線防線（預設：+5%保本、+8%回檔4%鎖利、破20MA提醒）</option>
+                    <option value="anti_whipsaw">🌊 10年回測防洗盤寬版（讓獲利奔跑：+12%保本、+18%回檔8%鎖利、連2日破20MA或破3%才賣）</option>
                   </select>
                 </div>
               </div>

@@ -170,4 +170,27 @@
 ### 排程 4：週一至週五 16:10 收盤 LINE 日報暨持股破月線檢查
 * **URL**：`https://tw-stock-fygn.onrender.com/api/cron/daily-push?key=你的CRON_SECRET`
 * **執行時間（Asia/Taipei）**：週一至週五（Mon–Fri）每天 **`16:10`**（Cron 表達式：`10 16 * * 1-5`）
-* **行為**：強制刷新當日最新收盤與三大法人籌碼，背景產出並發送收盤 LINE 日報（含雙大盤燈號、綠燈精選、持股動態防線與收盤跌破 `20MA` 檢查）。
+* **行為**：強制刷新當日最新收盤與三大法人籌碼，背景產出並發送收盤 LINE 日報（含雙大盤燈號、綠燈精選、持股動態防線與收盤跌破 `20MA` 檢查），並透過雲端 `alertDedup.dailyPushDate` 保證**同日最多只寄送 1 次**（支援 `cron-job.org` 提早 2 分鐘喚醒：`8,10`）。
+
+---
+
+## 七、v4.1 十年期回測實戰增強（加分徽章與可選防洗盤寬版防線）
+
+> **相容性聲明**：本節所有新增項目皆**完整保留第三章六大防呆鐵則與第四章 v4 十四項規格**，預設行為與 v4 完全一致；使用者可依風險偏好手動勾選「季線多頭排列」濾網或切換持股「防洗盤寬版」防守風格。
+
+1. **核心技術診斷與加分徽章（`src/dataEngine.mjs`、`public/app.js`、`src/lineBot.mjs`）**：
+   * **`trendAligned60`（`👑 季線多頭` 徽章）**：`ma20 !== null && ma60 !== null && last.close > ma20 && ma20 > ma60`。不影響既有選股過濾條件；前端左欄新增可選勾選框 **`#chk-trend60`（`只看「👑 季線多頭排列」順大勢股`）**，預設不勾選並自動記憶於 `localStorage`（鍵名：`tw_screener_only_trend60_v1`）。
+   * **`breakout20High`（`🚀 創20日新高` 徽章）**：收盤價大於不含當日之過去 20 個交易日最高收盤價（`prior20.length >= 10 && last.close > maxPrev20Close`）。
+   * **`breakMa20Consecutive2`**：連續 2 個交易日收盤價皆低於當日 `20MA`（`last.close < last.ma20 && prev.close < prev.ma20`）。
+   * **`breakMa20Deep3`**：單日收盤跌破 `20MA` 逾 `3%`（`last.close < last.ma20 * 0.97`）。
+   * LINE 每日收盤日報綠燈精選清單亦同步標示 `👑季線多頭` 與 `🚀創20日新高`。
+
+2. **持股管家「出場防守風格」雙選項（`defenseStyle`）**：
+   * 雲端記憶庫 `cloudStore.mjs`（`normalizePositionItem`）與 `POST /api/positions` 永久保存每檔持股的 `defenseStyle`（`'standard' | 'anti_whipsaw'`，預設 `'standard'`）。
+   * **`standard`（⚡ 標準短線防線・預設）**：完整維持 v4 規格（`+5% ~ <+8%` 保本 `ceil(買價 × 1.008)`、`>= +8%` 移動鎖利 `floor(highestPrice × 0.96)`、盤中達 `2R` 提醒停利、收盤破 `20MA` 即提醒）。
+   * **`anti_whipsaw`（🌊 10 年回測防洗盤寬版・可選）**：
+     * `< +12%`：維持原始停損 `baseStop`，給股價呼吸空間。
+     * `+12% ~ < +18%`：保本門檻上移至 `ceil(買進價 × 1.008)`。
+     * `>= +18%`：啟動寬版移動鎖利 `floor(highestPrice × 0.92)`（自最高價回檔 `8%` 才賣）。
+     * **盤中雷達與前端管家**：不因 `2R` 提前提醒停利（讓大波段獲利奔跑）。
+     * **盤後破月線檢查**：改為僅當 `breakMa20Consecutive2 || breakMa20Deep3`（連 2 日破 `20MA` 或單日破 `20MA` 逾 `3%`）才亮轉弱出場提醒，降低假跌破洗盤誤報。

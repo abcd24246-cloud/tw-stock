@@ -1350,6 +1350,17 @@ export function computeIndicatorsOnBars(bars, code, isTaiwan = true, opts = {}) 
     }
   }
 
+  // v4.1（10年回測實戰增強：純加分／診斷欄位，不更動既有 signalType 與 all3GatesPass 過濾條件）
+  const trendAligned60 = Boolean(ma20 !== null && ma60 !== null && last.close > ma20 && ma20 > ma60);
+  const prior20 = bars.slice(-21, -1);
+  let maxPrev20Close = -Infinity;
+  for (const pb of prior20) {
+    if (pb.close > maxPrev20Close) maxPrev20Close = pb.close;
+  }
+  const breakout20High = prior20.length >= 10 && last.close > maxPrev20Close;
+  const breakMa20Consecutive2 = Boolean(bars.length >= 2 && last.ma20 !== null && prev.ma20 !== null && last.close < last.ma20 && prev.close < prev.ma20);
+  const breakMa20Deep3 = Boolean(last.ma20 !== null && last.close < last.ma20 * 0.97);
+
   return {
     code,
     lastDate: last.date,
@@ -1398,6 +1409,10 @@ export function computeIndicatorsOnBars(bars, code, isTaiwan = true, opts = {}) 
     ma60Slope,
     ma60SlopeDiff,
     ma60Rising,
+    trendAligned60,
+    breakout20High,
+    breakMa20Consecutive2,
+    breakMa20Deep3,
     signalType,
     signalLabel,
     signalAdvice,

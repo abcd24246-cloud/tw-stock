@@ -407,11 +407,12 @@ export function computeStructureLevels(bars, rawClose, isTaiwan = true) {
 
 /**
  * 持股管家「波段最高價追蹤與動態保本／移動鎖利防守價」（對齊合法台股 Tick）
- * - 未達 +5%：維持原始前波低點停損價（floor 對齊 Tick）
- * - +5% ~ < +8%：保本門檻（買進價 × 1.008 採 ceil 對齊 Tick）
- * - >= +8%：啟動移動鎖利（highestPrice × 0.96 採 floor 對齊 Tick）
+ * 支援兩種防守風格（defenseStyle）：
+ * - 'standard'（預設既有防線）：+5% ~ <+8% 保本（買價×1.008 ceil）；>= +8% 移動鎖利（最高價×0.96 floor）
+ * - 'anti_whipsaw'（10年回測防洗盤寬版）：+12% ~ <+18% 保本（買價×1.008 ceil）；>= +18% 寬版移動鎖利（最高價×0.92 floor）
  */
 export function computeDynamicDefense(position, currentPrice, bars = []) {
+  const defenseStyle = position?.defenseStyle === 'anti_whipsaw' ? 'anti_whipsaw' : 'standard';
   const buyPrice = Number(position?.buyPrice) || Number(currentPrice) || 0;
   const cur = Number(currentPrice) || buyPrice;
   const rawHighest = Math.max(
@@ -443,23 +444,41 @@ export function computeDynamicDefense(position, currentPrice, bars = []) {
   let stageBadge = `🛑 維持原始停損防守（${baseStop} 元）`;
   let stageAdvice = `目前最高漲幅 +${maxGainPct.toFixed(1)}%（未滿 +5%），請維持「投資先生」原始停損條件單 ${baseStop} 元。`;
 
-  if (maxGainPct >= 8.0) {
-    const lockStop = roundToTaiwanTick(highestPrice * 0.96, 'floor');
-    suggestedDefensePrice = Math.max(baseStop, lockStop);
-    stage = 'trailing';
-    stageBadge = `🔒 啟動移動鎖利（高點回檔 4%：${suggestedDefensePrice} 元）`;
-    stageAdvice = `🔒 啟動移動鎖利，建議將條件單停損上移至高點回檔 4%（波段最高 ${highestPrice} 元 × 0.96 = ${suggestedDefensePrice} 元）`;
-  } else if (maxGainPct >= 5.0) {
-    const beStop = roundToTaiwanTick(buyPrice * 1.008, 'ceil');
-    suggestedDefensePrice = Math.max(baseStop, beStop);
-    stage = 'breakeven';
-    stageBadge = `🛡️ 已達保本門檻（保本防守價：${suggestedDefensePrice} 元）`;
-    stageAdvice = `🛡️ 已達保本門檻，建議將投資先生條件單停損上移至保本價（買進價 ${buyPrice} × 1.008 = ${suggestedDefensePrice} 元）`;
+  if (defenseStyle === 'anti_whipsaw') {
+    stageAdvice = `防洗盤寬版：未滿 +12% 維持原始停損（${baseStop} 元），給股價呼吸空間`;
+    if (maxGainPct >= 18.0) {
+      const lockStop = roundToTaiwanTick(highestPrice * 0.92, 'floor');
+      suggestedDefensePrice = Math.max(baseStop, lockStop);
+      stage = 'trailing';
+      stageBadge = `🌊 寬版移動鎖利（高點回檔 8%：${suggestedDefensePrice} 元，讓大波段獲利奔跑）`;
+      stageAdvice = `🌊 寬版移動鎖利已啟動，建議將條件單停損上移至高點回檔 8%（波段最高 ${highestPrice} 元 × 0.92 = ${suggestedDefensePrice} 元）`;
+    } else if (maxGainPct >= 12.0) {
+      const beStop = roundToTaiwanTick(buyPrice * 1.008, 'ceil');
+      suggestedDefensePrice = Math.max(baseStop, beStop);
+      stage = 'breakeven';
+      stageBadge = `🛡️ 寬版保本門檻（+12%達標，停損上移至保本價 ${suggestedDefensePrice} 元）`;
+      stageAdvice = `🛡️ 寬版保本門檻已達標，建議將投資先生條件單停損上移至保本價（買進價 ${buyPrice} × 1.008 = ${suggestedDefensePrice} 元）`;
+    }
+  } else {
+    if (maxGainPct >= 8.0) {
+      const lockStop = roundToTaiwanTick(highestPrice * 0.96, 'floor');
+      suggestedDefensePrice = Math.max(baseStop, lockStop);
+      stage = 'trailing';
+      stageBadge = `🔒 啟動移動鎖利（高點回檔 4%：${suggestedDefensePrice} 元）`;
+      stageAdvice = `🔒 啟動移動鎖利，建議將條件單停損上移至高點回檔 4%（波段最高 ${highestPrice} 元 × 0.96 = ${suggestedDefensePrice} 元）`;
+    } else if (maxGainPct >= 5.0) {
+      const beStop = roundToTaiwanTick(buyPrice * 1.008, 'ceil');
+      suggestedDefensePrice = Math.max(baseStop, beStop);
+      stage = 'breakeven';
+      stageBadge = `🛡️ 已達保本門檻（保本防守價：${suggestedDefensePrice} 元）`;
+      stageAdvice = `🛡️ 已達保本門檻，建議將投資先生條件單停損上移至保本價（買進價 ${buyPrice} × 1.008 = ${suggestedDefensePrice} 元）`;
+    }
   }
 
   const orderLimit = roundToTaiwanTick(suggestedDefensePrice * 0.975, 'floor');
 
   return {
+    defenseStyle,
     buyPrice,
     currentPrice: cur,
     highestPrice: +highestPrice.toFixed(2),

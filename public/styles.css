@@ -759,8 +759,9 @@ body {
 
 .sub-filter {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
   font-size: 0.78rem;
   color: var(--muted);
   padding-bottom: 10px;
@@ -870,6 +871,8 @@ body {
 .badge-whale { background: rgba(168, 85, 247, 0.22); color: #e9d5ff; border: 1px solid rgba(192, 132, 252, 0.45); }
 .badge-engine { background: rgba(249, 115, 22, 0.2); color: #fed7aa; border: 1px solid rgba(251, 146, 60, 0.45); }
 .badge-undercut { background: linear-gradient(90deg, rgba(236, 72, 153, 0.26), rgba(245, 158, 11, 0.24)); color: #fde047; border: 1px solid #f472b6; font-weight: 800; }
+.badge-trend60 { background: rgba(234, 179, 8, 0.2); color: #fde047; border: 1px solid rgba(250, 204, 21, 0.65); font-weight: 800; }
+.badge-breakout20 { background: linear-gradient(90deg, rgba(6, 182, 212, 0.24), rgba(168, 85, 247, 0.24)); color: #a5f3fc; border: 1px solid rgba(34, 211, 238, 0.6); font-weight: 800; }
 .badge-climax-warn { background: rgba(245, 158, 11, 0.24); color: #fde047; border: 1px solid #f59e0b; font-weight: 800; }
 .badge-risk-safe { background: rgba(15, 23, 42, 0.85); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35); }
 .badge-risk-danger { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid #ef4444; font-weight: 800; }
