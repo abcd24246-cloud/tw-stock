@@ -34,6 +34,8 @@ import {
 } from './newsEngine.mjs';
 import {
   getCloudMemoryInfo,
+  readCloudMemory,
+  writeCloudMemory,
   readCloudNewsCache
 } from './cloudStore.mjs';
 
@@ -125,10 +127,20 @@ async function runDailyPostMarketLinePush() {
   if (!status.ready) {
     return { ok: false, skipped: true, reason: 'LINE 尚未綁定完成' };
   }
+  const todayTaipei = getTaipeiNow().date;
+  const cloud = await readCloudMemory(true);
+  if (cloud?.alertDedup?.dailyPushDate === todayTaipei) {
+    return { ok: true, skipped: true, deduplicated: true, pushedDate: todayTaipei };
+  }
   const universe = await buildScreenerData(true);
   const text = await buildDailyReportText(universe);
   await sendLinePush(text);
-  return { ok: true, pushedDate: universe.latestInstDate };
+  await writeCloudMemory({
+    alertDedup: {
+      dailyPushDate: todayTaipei
+    }
+  });
+  return { ok: true, pushedDate: todayTaipei, instDate: universe.latestInstDate };
 }
 
 function triggerBackgroundCronJob(jobName, asyncWorker) {

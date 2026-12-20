@@ -95,6 +95,7 @@ export function normalizeState(raw) {
     lineSingleBudget: Number(obj.lineSingleBudget) > 0 ? Number(obj.lineSingleBudget) : 0,
     alertDedup: {
       morningUsAlertDate: typeof dedup.morningUsAlertDate === 'string' ? dedup.morningUsAlertDate : '',
+      dailyPushDate: typeof dedup.dailyPushDate === 'string' ? dedup.dailyPushDate : '',
       systemErrorAlertDate: typeof dedup.systemErrorAlertDate === 'string' ? dedup.systemErrorAlertDate : '',
       lastSystemError: typeof dedup.lastSystemError === 'string' ? dedup.lastSystemError : ''
     },
