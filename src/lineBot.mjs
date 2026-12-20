@@ -15,11 +15,13 @@ import {
   roundToTaiwanTick,
   computeYuantaOrderPrices,
   estimateNetPnl,
-  getTaipeiNow
+  getTaipeiNow,
+  computeStockGrade
 } from './dataEngine.mjs';
 import {
   readCloudMemory,
-  writeCloudMemory
+  writeCloudMemory,
+  readCloudNewsCache
 } from './cloudStore.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -630,10 +632,19 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
     lines.push(`━━━━━━━━━━━━━━`);
   }
 
-  // Section 2: 今日綠燈精選（已自動排除處置股與全額交割股）
+  // Section 2: 今日綠燈精選（已自動排除處置股、全額交割股與近 14 日重訊／新聞地雷股）
+  const cachedNews = await readCloudNewsCache(false).catch(() => null);
+  const twQuickMap = cachedNews?.twQuickMap || {};
   const greenList = universe.stocks
-    .filter(s => Boolean(s.all3GatesPass) && !s.isRestricted)
-    .sort((a, b) => (Number(Boolean(b.powerGreen)) - Number(Boolean(a.powerGreen))) || (b.totalRankScore - a.totalRankScore))
+    .filter(s => Boolean(s.all3GatesPass) && !s.isRestricted && !Boolean(twQuickMap[s.code]?.hasMine || s.hasMineNews))
+    .map(s => ({
+      stock: s,
+      gradeInfo: computeStockGrade(s, { hasMine: Boolean(twQuickMap[s.code]?.hasMine || s.hasMineNews) })
+    }))
+    .sort((a, b) => (b.gradeInfo.priority - a.gradeInfo.priority)
+      || (b.gradeInfo.score - a.gradeInfo.score)
+      || (Number(Boolean(b.stock.powerGreen)) - Number(Boolean(a.stock.powerGreen)))
+      || (b.stock.totalRankScore - a.stock.totalRankScore))
     .slice(0, 5);
 
   if (greenList.length === 0) {
@@ -645,7 +656,7 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
     } else {
       lines.push(`(💡 輸入如「選股 20000」即可指定單筆預算並自動記憶試算股數！)`);
     }
-    for (const s of greenList) {
+    for (const { stock: s, gradeInfo } of greenList) {
       const k = s.kline;
       const stopP = k.swingStopLoss ?? k.suggestedStopLoss;
       const yuanta = k.yuantaOrder || computeYuantaOrderPrices(k.close, stopP);
@@ -664,6 +675,9 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
       const tags = [
         s.sector || '',
         k.trendAligned60 ? '👑季線多頭' : '',
+        k.vcpTight ? '🎯VCP縮口' : '',
+        s.rsStrong ? `💪強於大盤+${s.rs20ExcessPct}%` : '',
+        s.instAccumStrong ? `🏦法人吃貨${s.inst5dVolSharePct}%` : '',
         k.breakout20High ? '🚀創20日新高' : '',
         s.undercutReversal ? '⚡破底翻+法人買' : '',
         k.climaxWarning ? '⚠️爆量過熱' : '',
@@ -672,7 +686,7 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
         k.kdMacdResonance ? '🔥KD低檔+MACD共振' : ''
       ].filter(Boolean).join('・');
       lines.push(
-        `• ${star}${s.code} ${s.name}（買價 ${fmtNum(yuanta.buyPrice)} 元）${tags ? `\n  [${tags}]` : ''}\n` +
+        `• [${gradeInfo.grade}級 ${gradeInfo.score}分] ${star}${s.code} ${s.name}（買價 ${fmtNum(yuanta.buyPrice)} 元）${tags ? `\n  [${tags}]` : ''}\n` +
         `  🛑停損觸發 ${fmtNum(yuanta.stopLossTrigger)} 元 / 限價 ${fmtNum(yuanta.stopLossOrderLimit)} 元 (${riskStr})${szLine}`
       );
     }

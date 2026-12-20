@@ -493,3 +493,86 @@ export function computeDynamicDefense(position, currentPrice, bars = []) {
     stageAdvice
   };
 }
+
+/**
+ * v4.2 前後端共用：A / B / C 綜合量化評級（零 AI、純數據與風控規則）
+ * @param {object} stock - 個股物件（含 kline、rs20ExcessPct、inst5dVolSharePct、hasMineNews 等）
+ * @param {object} [options] - { hasMine, mineTitle, dynVol, strategyHorizon }
+ */
+export function computeStockGrade(stock, options = {}) {
+  const k = stock?.kline || {};
+  const hasMine = Boolean(options.hasMine ?? stock?.hasMineNews);
+  const climaxWarning = Boolean(options.dynVol ? options.dynVol.climaxWarning : k.climaxWarning);
+  const oddLotLowLiquidity = Boolean(options.dynVol ? options.dynVol.oddLotLowLiquidity : k.oddLotLowLiquidity);
+  const nearResistance = Boolean(k.structure?.nearResistanceWarning);
+  const stopRiskPct = Number.isFinite(Number(k.stopRiskPct)) ? Number(k.stopRiskPct) : 0;
+  const stopRiskHigh = stopRiskPct > 8;
+
+  const avoidReasons = [];
+  if (stock?.isRestricted) avoidReasons.push('處置/全額交割');
+  if (hasMine) avoidReasons.push('近14日地雷重訊');
+  if (stopRiskHigh) avoidReasons.push(`停損過遠(${stopRiskPct.toFixed(1)}%)`);
+  if (climaxWarning) avoidReasons.push('3倍爆量過熱');
+  if (nearResistance) avoidReasons.push('逼近前高壓力');
+
+  const strategyHorizon = options.strategyHorizon === 'mid' ? 'mid' : 'short';
+  const basePass = Boolean(strategyHorizon === 'mid' ? stock?.midGreen : stock?.all3GatesPass);
+  let rawScore = basePass ? 52 : 32;
+
+  if (k.trendAligned60) rawScore += 12;
+
+  if (stopRiskPct > 0 && stopRiskPct <= 6) rawScore += 10;
+  else if (stopRiskPct > 0 && stopRiskPct <= 8) rawScore += 4;
+
+  const rs20 = Number(stock?.rs20ExcessPct);
+  if (Number.isFinite(rs20)) {
+    if (rs20 >= 2) rawScore += 8;
+    else if (rs20 > 0) rawScore += 4;
+  }
+
+  if (k.vcpTight) rawScore += 8;
+
+  const instShare = Number(stock?.inst5dVolSharePct);
+  if (Number.isFinite(instShare)) {
+    if (instShare >= 10) rawScore += 8;
+    else if (instShare >= 5) rawScore += 4;
+  }
+
+  if (k.kdMacdResonance) rawScore += 6;
+  if (stock?.undercutReversal) rawScore += 6;
+  if (k.breakout20High) rawScore += 5;
+
+  if (oddLotLowLiquidity) rawScore -= 8;
+  if (stock?.upcomingExDividend) rawScore -= 6;
+  rawScore -= 22 * avoidReasons.length;
+
+  const score = Math.max(0, Math.min(100, Math.round(rawScore)));
+
+  let grade = 'B';
+  let priority = 2;
+  let badgeLabel = '🟡 B級次選';
+
+  if (avoidReasons.length > 0) {
+    grade = 'C';
+    priority = 1;
+    badgeLabel = '🔴 建議避開';
+  } else if (
+    score >= 70 &&
+    !oddLotLowLiquidity &&
+    stopRiskPct > 0 &&
+    stopRiskPct <= 6.5 &&
+    (k.trendAligned60 || (Number.isFinite(rs20) && rs20 > 0) || k.vcpTight)
+  ) {
+    grade = 'A';
+    priority = 3;
+    badgeLabel = '🟢 A級首選';
+  }
+
+  return {
+    grade,
+    priority,
+    score,
+    badgeLabel,
+    avoidReasons
+  };
+}

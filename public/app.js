@@ -4,7 +4,8 @@ import {
   calculateSuggestedPosition,
   computeStructureLevels,
   computeDynamicDefense,
-  estimateNetPnl
+  estimateNetPnl,
+  computeStockGrade
 } from './sharedMath.mjs';
 import {
   ALL_CUSTOM_SECTORS,
@@ -23,11 +24,13 @@ const LS_MONTHLY_LOSS_PCT = 'tw_screener_monthly_loss_pct_v1';
 const LS_ACCESS_PIN = 'tw_screener_access_pin';
 const LS_CB_DISMISSED = 'tw_screener_cb_dismissed_v1';
 const LS_ONLY_TREND60 = 'tw_screener_only_trend60_v1';
+const LS_SIMPLE_MODE = 'tw_screener_simple_mode_v1';
 
 const savedHorizon = localStorage.getItem('tw_screener_horizon') === 'mid' ? 'mid' : 'short';
 const savedBudgetMode = localStorage.getItem(LS_BUDGET_MODE) === 'account' ? 'account' : 'single';
 const savedFeeMode = localStorage.getItem(LS_FEE_MODE) === 'standard20' ? 'standard20' : 'discount1';
 const savedOnlyTrend60 = localStorage.getItem(LS_ONLY_TREND60) === '1';
+const savedSimpleMode = localStorage.getItem(LS_SIMPLE_MODE) === '1';
 
 const state = {
   mainView: 'screener',        // 'screener' | 'news'
@@ -48,6 +51,7 @@ const state = {
   selectedSector: 'ALL',
   onlyFundPass: true,
   onlyTrend60: savedOnlyTrend60,
+  simpleMode: savedSimpleMode,
   showExtraMA: true,
   chartZoomDays: savedHorizon === 'mid' ? 90 : (window.innerWidth < 680 ? 20 : 30),
   tallChart: false,
@@ -965,6 +969,16 @@ function renderClosedTradesHistory() {
   }).join('');
 }
 
+function getLiveStockGrade(s) {
+  const qn = state.twNewsQuickMap?.[s.code];
+  return computeStockGrade(s, {
+    hasMine: Boolean(qn?.hasMine || s.hasMineNews),
+    mineTitle: qn?.mineTitle || s.mineNewsTitle || '',
+    dynVol: evaluateDynamicVolume(s),
+    strategyHorizon: state.strategyHorizon
+  });
+}
+
 function getFilteredStocks() {
   const tab = state.activeTab;
   const secFilter = state.selectedSector || 'ALL';
@@ -1030,6 +1044,12 @@ function getFilteredStocks() {
 
   if (tab === 'whale_lock') {
     list.sort((a, b) => (Math.max(b.trustTodaySharePct || 0, b.trust5dSharePct || 0) - Math.max(a.trustTodaySharePct || 0, a.trust5dSharePct || 0)) || (b.trustStreak - a.trustStreak));
+  } else if (tab === 'sop_buy' || tab === 'power_green') {
+    list.sort((a, b) => {
+      const ga = getLiveStockGrade(a);
+      const gb = getLiveStockGrade(b);
+      return (gb.priority - ga.priority) || (gb.score - ga.score) || ((b.totalRankScore || 0) - (a.totalRankScore || 0));
+    });
   } else if (isMid) {
     list.sort((a, b) => (Number(Boolean(b.midPowerGreen)) - Number(Boolean(a.midPowerGreen))) || (Number(Boolean(b.midGreen)) - Number(Boolean(a.midGreen))) || ((b.revYoY || 0) - (a.revYoY || 0)));
   }
@@ -1078,53 +1098,73 @@ function renderList() {
     }
 
     const dynVol = evaluateDynamicVolume(s);
+    const grade = getLiveStockGrade(s);
+    const gradeBadgeHtml = `<span class="badge badge-grade-${grade.grade.toLowerCase()}">${escapeHtml(grade.badgeLabel)} ${grade.score}分</span>`;
     const badges = [];
-    if (s.sector) {
-      badges.push(`<span class="badge badge-sector">${escapeHtml(s.sector)}</span>`);
-    }
-    if (Array.isArray(s.secondarySectors)) {
-      for (const sec2 of s.secondarySectors) {
-        badges.push(`<span class="badge badge-sector">${escapeHtml(sec2)}</span>`);
+    if (state.simpleMode) {
+      if (isHeld) badges.push(`<span class="badge" style="background:#2563eb; color:#fff;">🔔 雷達盯盤中</span>`);
+      if (grade.grade === 'C' && grade.avoidReasons.length > 0) {
+        for (const r of grade.avoidReasons) {
+          badges.push(`<span class="badge badge-risk-danger">⚠️ ${escapeHtml(r)}</span>`);
+        }
+      }
+    } else {
+      if (s.sector) {
+        badges.push(`<span class="badge badge-sector">${escapeHtml(s.sector)}</span>`);
+      }
+      if (Array.isArray(s.secondarySectors)) {
+        for (const sec2 of s.secondarySectors) {
+          badges.push(`<span class="badge badge-sector">${escapeHtml(sec2)}</span>`);
+        }
+      }
+      if (isHeld) badges.push(`<span class="badge" style="background:#2563eb; color:#fff;">🔔 雷達盯盤中</span>`);
+      if (dynVol.climaxWarning) {
+        badges.push(`<span class="badge badge-climax-warn">⚠️ 爆量過熱（防隔日震盪）</span>`);
+      }
+      if (k.structure?.nearResistanceWarning) {
+        badges.push(`<span class="badge badge-bulltrap">${escapeHtml(k.structure.nearResistanceText)}</span>`);
+      }
+      if (dynVol.oddLotLowLiquidity) {
+        badges.push(`<span class="badge badge-liq-warn">⚠️ 零股流動性偏低（MV5 ${fmtInt(dynVol.mv5)}張）</span>`);
+      }
+      if (s.exDividendWarning) {
+        badges.push(`<span class="badge badge-climax-warn">⚠️ 即將除權息(${escapeHtml(s.upcomingExDividend?.date || '')})</span>`);
+      }
+      if (s.undercutReversal) {
+        badges.push(`<span class="badge badge-undercut">⚡ 破底翻+法人買</span>`);
+      }
+      if (k.trendAligned60) {
+        badges.push(`<span class="badge badge-trend60">👑 季線多頭</span>`);
+      }
+      if (k.vcpTight) {
+        badges.push(`<span class="badge badge-vcp">🎯 VCP縮口</span>`);
+      }
+      if (s.rsStrong && Number.isFinite(Number(s.rs20ExcessPct))) {
+        badges.push(`<span class="badge badge-rs">💪 強於大盤 +${s.rs20ExcessPct}%</span>`);
+      }
+      if (s.instAccumStrong && Number.isFinite(Number(s.inst5dVolSharePct))) {
+        badges.push(`<span class="badge badge-inst-share">🏦 法人吃貨 ${s.inst5dVolSharePct}%</span>`);
+      }
+      if (k.breakout20High) {
+        badges.push(`<span class="badge badge-breakout20">🚀 創20日新高</span>`);
+      }
+      if (s.whaleLabel) {
+        badges.push(`<span class="badge badge-whale">${escapeHtml(s.whaleLabel)}</span>`);
+      } else if (s.trustStreak >= 2) {
+        badges.push(`<span class="badge badge-inst">投信連買${s.trustStreak}天</span>`);
+      } else if (s.foreignStreak >= 2) {
+        badges.push(`<span class="badge badge-inst">外資連買${s.foreignStreak}天</span>`);
+      }
+      if (k.kdMacdResonance) {
+        badges.push(`<span class="badge badge-engine">🔥 KD低檔+MACD共振</span>`);
       }
     }
-    if (isHeld) badges.push(`<span class="badge" style="background:#2563eb; color:#fff;">🔔 雷達盯盤中</span>`);
-    if (dynVol.climaxWarning) {
-      badges.push(`<span class="badge badge-climax-warn">⚠️ 爆量過熱（防隔日震盪）</span>`);
-    }
-    if (k.structure?.nearResistanceWarning) {
-      badges.push(`<span class="badge badge-bulltrap">${escapeHtml(k.structure.nearResistanceText)}</span>`);
-    }
-    if (dynVol.oddLotLowLiquidity) {
-      badges.push(`<span class="badge badge-liq-warn">⚠️ 零股流動性偏低（MV5 ${fmtInt(dynVol.mv5)}張）</span>`);
-    }
-    if (s.exDividendWarning) {
-      badges.push(`<span class="badge badge-climax-warn">⚠️ 即將除權息(${escapeHtml(s.upcomingExDividend?.date || '')})</span>`);
-    }
-    if (s.undercutReversal) {
-      badges.push(`<span class="badge badge-undercut">⚡ 破底翻+法人買</span>`);
-    }
-    if (k.trendAligned60) {
-      badges.push(`<span class="badge badge-trend60">👑 季線多頭</span>`);
-    }
-    if (k.breakout20High) {
-      badges.push(`<span class="badge badge-breakout20">🚀 創20日新高</span>`);
-    }
-    if (s.whaleLabel) {
-      badges.push(`<span class="badge badge-whale">${escapeHtml(s.whaleLabel)}</span>`);
-    } else if (s.trustStreak >= 2) {
-      badges.push(`<span class="badge badge-inst">投信連買${s.trustStreak}天</span>`);
-    } else if (s.foreignStreak >= 2) {
-      badges.push(`<span class="badge badge-inst">外資連買${s.foreignStreak}天</span>`);
-    }
-    if (k.kdMacdResonance) {
-      badges.push(`<span class="badge badge-engine">🔥 KD低檔+MACD共振</span>`);
-    }
 
-    // 【規格 3】日 K 動能數值軌跡
+    // 【規格 3】日 K 動能數值軌跡（極簡模式隱藏以降低視覺雜訊）
     const oscPrev = k.prevMacdOsc !== undefined ? k.prevMacdOsc : '--';
     const oscNow = k.macdOsc !== undefined ? k.macdOsc : '--';
     const oscGrowing = Number(oscNow) >= Number(oscPrev);
-    const momentumRowHtml = `
+    const momentumRowHtml = state.simpleMode ? '' : `
       <div class="momentum-trace-row">
         📊 日K動能：K <b>${k.kdK ?? '--'}</b> / D <b>${k.kdD ?? '--'}</b> ｜ MACD柱 <b>${oscPrev}</b> ➔ <b style="color:${oscGrowing ? '#fca5a5' : '#86efac'};">${oscNow}</b>
       </div>
@@ -1165,6 +1205,7 @@ function renderList() {
           </div>
         </div>
         <div class="badges">
+          ${gradeBadgeHtml}
           <span class="badge" style="${tlStyle}">${escapeHtml(tl.badge)}</span>
           ${badges.join('')}
         </div>
@@ -1174,7 +1215,7 @@ function renderList() {
           ${riskBadgeHtml}
         </div>
         ${posRowHtml}
-        ${renderQuickNewsWidgetHtml(s.code, false)}
+        ${state.simpleMode ? '' : renderQuickNewsWidgetHtml(s.code, false)}
       </div>
     `;
   }).join('');
@@ -1313,7 +1354,17 @@ function selectStock(s) {
     secBadge.textContent = `🏷️ ${allSec}`;
     secBadge.style.display = 'inline-block';
   }
-  el('d-sub').textContent = `最新收盤日：${k.lastDate} ｜ 今日成交量：${fmtInt(k.volumeLots)} 張（5日均量 MV5：${fmtInt(k.mv5)} 張） ｜ 日K動能：K=${k.kdK}/D=${k.kdD}，MACD柱 ${k.prevMacdOsc ?? '--'}➔${k.macdOsc ?? '--'}`;
+  const dGrade = getLiveStockGrade(s);
+  const rsText = Number.isFinite(Number(s.rs20ExcessPct))
+    ? (s.rs20ExcessPct >= 0 ? `強於大盤 +${s.rs20ExcessPct}%` : `落後大盤 ${s.rs20ExcessPct}%`)
+    : 'RS --';
+  const instShareText = Number.isFinite(Number(s.inst5dVolSharePct))
+    ? `${s.inst5dVolSharePct}%`
+    : '--';
+  const vcpText = k.vcpTight
+    ? `🎯 VCP縮口 (ATR縮比 ${k.vcpRatio ?? '--'})`
+    : (k.vcpRatio != null ? `ATR縮比 ${k.vcpRatio}` : 'VCP --');
+  el('d-sub').textContent = `評級：${dGrade.grade}級 ${dGrade.score}分 ｜ ${rsText} ｜ 5日法人吃貨佔比：${instShareText} ｜ ${vcpText} ｜ 最新收盤日：${k.lastDate} ｜ 今日成交量：${fmtInt(k.volumeLots)} 張（MV5：${fmtInt(k.mv5)} 張） ｜ 日K動能：K=${k.kdK}/D=${k.kdD}，MACD柱 ${k.prevMacdOsc ?? '--'}➔${k.macdOsc ?? '--'}`;
 
   const priceEl = el('d-price');
   priceEl.textContent = `${fmtNum(k.close)} 元`;
@@ -2540,6 +2591,16 @@ function init() {
     chkTrend60.addEventListener('change', (e) => {
       state.onlyTrend60 = e.target.checked;
       localStorage.setItem(LS_ONLY_TREND60, state.onlyTrend60 ? '1' : '0');
+      renderList();
+    });
+  }
+
+  const chkSimpleMode = el('chk-simple-mode');
+  if (chkSimpleMode) {
+    chkSimpleMode.checked = state.simpleMode;
+    chkSimpleMode.addEventListener('change', (e) => {
+      state.simpleMode = e.target.checked;
+      localStorage.setItem(LS_SIMPLE_MODE, state.simpleMode ? '1' : '0');
       renderList();
     });
   }

@@ -3,7 +3,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   readCloudMemory,
-  writeCloudMemory
+  writeCloudMemory,
+  readCloudNewsCache
 } from './cloudStore.mjs';
 import {
   roundToTaiwanTick,
@@ -11,7 +12,8 @@ import {
   calculateSuggestedPosition,
   computeStructureLevels,
   computeDynamicDefense,
-  estimateNetPnl
+  estimateNetPnl,
+  computeStockGrade
 } from '../public/sharedMath.mjs';
 import {
   resolveStockSector,
@@ -24,7 +26,8 @@ export {
   calculateSuggestedPosition,
   computeStructureLevels,
   computeDynamicDefense,
-  estimateNetPnl
+  estimateNetPnl,
+  computeStockGrade
 };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -848,6 +851,7 @@ function evaluateIndexTrafficLight(name, bars) {
       ma20: null,
       ma60: null,
       ma60Slope: null,
+      ret20Pct: null,
       streakText: '資料載入中'
     };
   }
@@ -912,6 +916,11 @@ function evaluateIndexTrafficLight(name, bars) {
     streakText = `連 ${belowBothDays} 日破線，惟 60MA 斜率仍上揚支撐`;
   }
 
+  const ref20 = bars[n - 21];
+  const ret20Pct = (ref20 && ref20.close > 0)
+    ? +(((last.close - ref20.close) / ref20.close) * 100).toFixed(2)
+    : null;
+
   return {
     name,
     light,
@@ -923,6 +932,7 @@ function evaluateIndexTrafficLight(name, bars) {
     ma20: last.ma20,
     ma60: last.ma60,
     ma60Slope,
+    ret20Pct,
     aboveBothDays,
     belowBothDays,
     streakText
@@ -1361,6 +1371,53 @@ export function computeIndicatorsOnBars(bars, code, isTaiwan = true, opts = {}) 
   const breakMa20Consecutive2 = Boolean(bars.length >= 2 && last.ma20 !== null && prev.ma20 !== null && last.close < last.ma20 && prev.close < prev.ma20);
   const breakMa20Deep3 = Boolean(last.ma20 !== null && last.close < last.ma20 * 0.97);
 
+  // v4.2：近 20 日漲跌幅（用於計算相對大盤強弱 RS）與 VCP 波動收縮（排除當日突破 K 棒）
+  const ret20Pct = (bars.length >= 21 && bars[bars.length - 21].close > 0)
+    ? +(((last.close - bars[bars.length - 21].close) / bars[bars.length - 21].close) * 100).toFixed(2)
+    : null;
+
+  const trPcts = [];
+  const trStart = Math.max(1, bars.length - 21);
+  const trEnd = bars.length - 2; // 不含當日突破棒
+  for (let i = trStart; i <= trEnd; i++) {
+    const b = bars[i];
+    const prevB = bars[i - 1];
+    if (!b || !prevB || !(b.close > 0)) continue;
+    const tr = Math.max(
+      b.high - b.low,
+      Math.abs(b.high - prevB.close),
+      Math.abs(b.low - prevB.close)
+    );
+    trPcts.push((tr / b.close) * 100);
+  }
+  const atr5Slice = trPcts.slice(-5);
+  const atr20Slice = trPcts.slice(-20);
+  const atr5Pct = atr5Slice.length >= 5
+    ? +(atr5Slice.reduce((sum, v) => sum + v, 0) / atr5Slice.length).toFixed(2)
+    : null;
+  const atr20Pct = atr20Slice.length >= 10
+    ? +(atr20Slice.reduce((sum, v) => sum + v, 0) / atr20Slice.length).toFixed(2)
+    : null;
+  const vcpRatio = (atr20Pct !== null && atr20Pct > 0 && atr5Pct !== null)
+    ? +(atr5Pct / atr20Pct).toFixed(2)
+    : null;
+  const bars60 = bars.slice(-60);
+  let high60 = -Infinity;
+  for (const b60 of bars60) {
+    if (b60.high > high60) high60 = b60.high;
+  }
+  const nearHigh60 = high60 > 0 && last.close >= high60 * 0.85;
+  const vcpTight = Boolean(
+    vcpRatio !== null &&
+    vcpRatio <= 0.78 &&
+    atr5Pct !== null &&
+    atr5Pct <= 4.2 &&
+    nearHigh60 &&
+    ma20 !== null &&
+    last.close >= ma20 &&
+    ma20Rising
+  );
+
   return {
     code,
     lastDate: last.date,
@@ -1413,6 +1470,10 @@ export function computeIndicatorsOnBars(bars, code, isTaiwan = true, opts = {}) 
     breakout20High,
     breakMa20Consecutive2,
     breakMa20Deep3,
+    ret20Pct,
+    atr5Pct,
+    vcpRatio,
+    vcpTight,
     signalType,
     signalLabel,
     signalAdvice,
@@ -1789,7 +1850,7 @@ export function evaluateCircuitBreaker(closedTrades = [], singleBudget = 20000, 
 }
 
 // Enrich a stock with Sector tags, Whale Lock Ratio, Undercut Reversal, Disposal/Ex-Dividend Guards & Power Green flags
-function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}) {
+function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}, taiexRet20Pct = null, twNewsQuickMap = {}) {
   const sectorInfo = resolveStockSector(s.code, s.industry, s.market);
   s.sector = sectorInfo.primary;
   s.secondarySectors = sectorInfo.secondary;
@@ -1820,6 +1881,22 @@ function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}) {
   s.trust5dSharePct = sum5dVol > 0 && s.trust5dLots > 0
     ? +((s.trust5dLots / sum5dVol) * 100).toFixed(1)
     : 0;
+
+  // v4.2：近 5 日三大法人（投信+外資）買超佔成交量比
+  const inst5dNetLots = (s.trust5dLots || 0) + (s.foreign5dLots || 0);
+  s.inst5dVolSharePct = sum5dVol > 0 ? +((inst5dNetLots / sum5dVol) * 100).toFixed(1) : 0;
+  s.instAccumStrong = Boolean(s.inst5dVolSharePct >= 8.0 && inst5dNetLots > 0);
+
+  // v4.2：相對於台灣加權指數 20 日超額強弱 (RS)
+  s.rs20ExcessPct = (k.ret20Pct !== null && Number.isFinite(Number(taiexRet20Pct)))
+    ? +(k.ret20Pct - Number(taiexRet20Pct)).toFixed(1)
+    : null;
+  s.rsStrong = Boolean(s.rs20ExcessPct !== null && s.rs20ExcessPct >= 2.0);
+
+  // v4.2：跨頁連動近 14 日官方重訊／新聞地雷
+  const qn = twNewsQuickMap?.[s.code] || null;
+  s.hasMineNews = Boolean(qn?.hasMine);
+  s.mineNewsTitle = qn?.mineTitle || '';
 
   if (s.trustStreak >= 2 && (s.trustTodaySharePct >= 3.0 || s.trust5dSharePct >= 2.5)) {
     s.whaleLock = 'heavy';
@@ -1911,6 +1988,9 @@ function enrichStockStrategyMetrics(s, restrictedMap = {}, exDivMap = {}) {
   s.midTrendBull = midMacdBull && (Boolean(k.ma60Rising) || undercutNear60MA);
   s.midGreen = gate2Pass && midBuy && (gate1Pass || s.midFundStrong);
   s.midPowerGreen = s.midGreen && s.midFundStrong && s.midTrendBull;
+
+  // v4.2：A / B / C 綜合量化評級（不更動既有 all3GatesPass / powerGreen 布林值）
+  s.gradeInfo = computeStockGrade(s, { hasMine: s.hasMineNews, mineTitle: s.mineNewsTitle });
   return s;
 }
 
@@ -2223,13 +2303,18 @@ export async function buildScreenerData(forceRefresh = false) {
     .filter(s => s.kline && s.kline.liquidityPass && !s.kline.climaxExcluded && !restrictedMap[s.code])
     .concat(topPool.filter(s => s.kline && (!s.kline.liquidityPass || s.kline.climaxExcluded || restrictedMap[s.code]) && watchlist.includes(s.code)));
 
+  // v4.2：非阻塞讀取快取新聞重訊 map 供跨頁地雷降級與 A/B/C 評級
+  const cachedNews = await readCloudNewsCache(false).catch(() => null);
+  const twNewsQuickMap = cachedNews?.twQuickMap || {};
+  const taiexRet20Pct = marketWeather?.taiex?.ret20Pct ?? null;
+
   const seen = new Set();
   const finalStocks = [];
   for (const s of enrichedStocks) {
     if (seen.has(s.code)) continue;
     seen.add(s.code);
 
-    enrichStockStrategyMetrics(s, restrictedMap, exDivMap);
+    enrichStockStrategyMetrics(s, restrictedMap, exDivMap, taiexRet20Pct, twNewsQuickMap);
     const sig = s.kline.signalType;
     const eng = s.kline.engineStatus;
     const gate2Pass = /^00/.test(s.code) || s.fundamentalPass;
@@ -2239,8 +2324,9 @@ export async function buildScreenerData(forceRefresh = false) {
     const whaleBoost = s.whaleLock === 'heavy' ? 42 : s.whaleLock === 'mild' ? 22 : 0;
     const undercutBoost = s.undercutReversal ? 32 : 0;
     const riskPenalty = s.kline.stopRiskHigh ? -18 : 8;
+    const gradeBoost = s.gradeInfo?.grade === 'A' ? 45 : s.gradeInfo?.grade === 'B' ? 10 : -80;
 
-    s.totalRankScore = +(s.instScore + signalBoost + resonanceBoost + whaleBoost + undercutBoost + riskPenalty + (gate2Pass ? 30 : -25)).toFixed(1);
+    s.totalRankScore = +(s.instScore + signalBoost + resonanceBoost + whaleBoost + undercutBoost + riskPenalty + gradeBoost + (gate2Pass ? 30 : -25)).toFixed(1);
     finalStocks.push(s);
   }
 
@@ -2330,6 +2416,9 @@ export async function getSingleStockDetail(code) {
   }
   if (!base.kline) return null;
 
-  enrichStockStrategyMetrics(base, universe.restrictedMap, universe.exDivMap);
+  const cachedNews = await readCloudNewsCache(false).catch(() => null);
+  const twNewsQuickMap = cachedNews?.twQuickMap || {};
+  const taiexRet20Pct = universe?.marketWeather?.taiex?.ret20Pct ?? null;
+  enrichStockStrategyMetrics(base, universe.restrictedMap, universe.exDivMap, taiexRet20Pct, twNewsQuickMap);
   return base;
 }
