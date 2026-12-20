@@ -186,6 +186,7 @@
           <summary style="cursor:pointer; font-size:0.8rem; color:#93c5fd; font-weight:700;">
             📜 展開檢視：近期已平倉交易紀錄（實戰與模擬分開統計）
           </summary>
+          <div id="closed-trades-stats" class="trade-stats-grid"></div>
           <div id="closed-trades-list" class="closed-trades-list"></div>
         </details>
       </section>
@@ -343,6 +344,19 @@
                     <option value="anti_whipsaw">🌊 10年回測防洗盤寬版（讓獲利奔跑：+12%保本、+18%回檔8%鎖利、連2日破20MA或破3%才賣）</option>
                   </select>
                 </div>
+              </div>
+              <div id="pre-order-checklist" class="preorder-checklist">
+                <div class="poc-title">✅ 下單前 4 項防手滑檢查清單（實戰持股須完成手動打勾）</div>
+                <div id="poc-auto-market" class="poc-item">1. 大盤紅綠燈檢查中...</div>
+                <div id="poc-auto-grade" class="poc-item">2. 個股評級檢查中...</div>
+                <label class="poc-check">
+                  <input id="chk-pre-limit" type="checkbox" />
+                  <span>3. 我已確認在投資先生使用<b>「限價單」</b>（不掛市價追高）</span>
+                </label>
+                <label class="poc-check">
+                  <input id="chk-pre-stop" type="checkbox" />
+                  <span>4. 我已記下停損觸發價／限價，買進後會同步掛好<b>停損條件單</b></span>
+                </label>
               </div>
               <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:10px;">
                 <button id="btn-cancel-sim" class="btn" type="button">取消</button>

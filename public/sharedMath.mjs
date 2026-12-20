@@ -591,3 +591,60 @@ export function computeStockGrade(stock, options = {}) {
     avoidReasons
   };
 }
+
+/**
+ * v4.3 前後端共用：實戰／模擬已平倉戰績統計（勝率、平均賺賠、賺賠比、獲利因子、每筆期望值）
+ * @param {Array<object>} closedTrades
+ */
+export function computeTradeStats(closedTrades = []) {
+  const arr = Array.isArray(closedTrades) ? closedTrades : [];
+  const calcGroup = (list) => {
+    const count = list.length;
+    let wins = 0;
+    let losses = 0;
+    let sumWin = 0;
+    let sumLossAbs = 0;
+    let totalNetPnl = 0;
+
+    for (const t of list) {
+      const pnl = Number(t?.netPnl);
+      if (!Number.isFinite(pnl)) continue;
+      totalNetPnl += pnl;
+      if (pnl > 0) {
+        wins++;
+        sumWin += pnl;
+      } else if (pnl < 0) {
+        losses++;
+        sumLossAbs += Math.abs(pnl);
+      }
+    }
+
+    const winRatePct = count > 0 ? +((wins / count) * 100).toFixed(1) : 0;
+    const avgWin = wins > 0 ? Math.round(sumWin / wins) : 0;
+    const avgLoss = losses > 0 ? Math.round(sumLossAbs / losses) : 0;
+    const payoffRatio = avgLoss > 0 ? +(avgWin / avgLoss).toFixed(2) : (avgWin > 0 ? null : 0);
+    const profitFactor = sumLossAbs > 0 ? +(sumWin / sumLossAbs).toFixed(2) : (sumWin > 0 ? null : 0);
+    const expectancy = count > 0 ? Math.round(totalNetPnl / count) : 0;
+
+    return {
+      count,
+      wins,
+      losses,
+      winRatePct,
+      totalNetPnl: Math.round(totalNetPnl),
+      avgWin,
+      avgLoss,
+      payoffRatio,
+      profitFactor,
+      expectancy
+    };
+  };
+
+  const real = arr.filter(t => t?.isSim === false);
+  const sim = arr.filter(t => t?.isSim !== false);
+  return {
+    real: calcGroup(real),
+    sim: calcGroup(sim),
+    all: calcGroup(arr)
+  };
+}

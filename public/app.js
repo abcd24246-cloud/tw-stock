@@ -5,7 +5,8 @@ import {
   computeStructureLevels,
   computeDynamicDefense,
   estimateNetPnl,
-  computeStockGrade
+  computeStockGrade,
+  computeTradeStats
 } from './sharedMath.mjs';
 import {
   ALL_CUSTOM_SECTORS,
@@ -941,8 +942,34 @@ function renderButler() {
   });
 }
 
+function renderTradeStatCardHtml(title, st) {
+  const pnlCls = st.totalNetPnl > 0 ? 'up' : st.totalNetPnl < 0 ? 'down' : 'flat';
+  const pnlSign = st.totalNetPnl > 0 ? '+' : '';
+  const expCls = st.expectancy > 0 ? 'up' : st.expectancy < 0 ? 'down' : 'flat';
+  const expSign = st.expectancy > 0 ? '+' : '';
+  const payoffText = st.payoffRatio === null ? '∞' : st.payoffRatio.toFixed(2);
+  const pfText = st.profitFactor === null ? '∞' : st.profitFactor.toFixed(2);
+  return `
+    <div class="trade-stat-card">
+      <div class="ts-head">
+        <span>${escapeHtml(title)}（${st.count} 筆）</span>
+        <span class="${pnlCls}">${pnlSign}${fmtInt(st.totalNetPnl)} 元</span>
+      </div>
+      <div class="ts-metrics">
+        <div class="ts-metric"><small>勝率</small><b>${st.winRatePct.toFixed(1)}% (${st.wins}勝${st.losses}敗)</b></div>
+        <div class="ts-metric"><small>賺賠比</small><b>${payoffText}</b></div>
+        <div class="ts-metric"><small>獲利因子 PF</small><b>${pfText}</b></div>
+        <div class="ts-metric"><small>平均賺</small><b class="up">+${fmtInt(st.avgWin)}</b></div>
+        <div class="ts-metric"><small>平均賠</small><b class="down">-${fmtInt(st.avgLoss)}</b></div>
+        <div class="ts-metric"><small>每筆期望值</small><b class="${expCls}">${expSign}${fmtInt(st.expectancy)} 元</b></div>
+      </div>
+    </div>
+  `;
+}
+
 function renderClosedTradesHistory() {
   const wrap = el('closed-trades-details');
+  const statsEl = el('closed-trades-stats');
   const listEl = el('closed-trades-list');
   const trades = state.closedTrades || [];
   if (!wrap || !listEl) return;
@@ -952,6 +979,13 @@ function renderClosedTradesHistory() {
     return;
   }
   wrap.style.display = 'block';
+  if (statsEl) {
+    const stats = computeTradeStats(trades);
+    const cards = [];
+    if (stats.real.count > 0) cards.push(renderTradeStatCardHtml('💰 實戰戰績', stats.real));
+    if (stats.sim.count > 0) cards.push(renderTradeStatCardHtml('🧪 模擬戰績', stats.sim));
+    statsEl.innerHTML = cards.join('');
+  }
   listEl.innerHTML = trades.slice(0, 20).map(t => {
     const isReal = t.isSim === false;
     const cls = Number(t.netPnl) > 0 ? 'up' : Number(t.netPnl) < 0 ? 'down' : 'flat';
@@ -1929,6 +1963,38 @@ function checkRealConcentrationWarning(targetStock) {
   return null;
 }
 
+function refreshPreOrderChecklist(s, isEditing = false) {
+  const mktEl = el('poc-auto-market');
+  const gradeEl = el('poc-auto-grade');
+  const limitChk = el('chk-pre-limit');
+  const stopChk = el('chk-pre-stop');
+  if (!s) return { marketBear: false, grade: { grade: 'B', avoidReasons: [] } };
+
+  const marketBear = Boolean(
+    state.marketWeather?.taiex?.light === 'red' &&
+    state.marketWeather?.otc?.light === 'red'
+  );
+  if (mktEl) {
+    mktEl.className = `poc-item ${marketBear ? 'poc-warn' : 'poc-ok'}`;
+    mktEl.textContent = marketBear
+      ? '⚠️ 1. 警戒：今日大盤「雙紅燈空頭」，建議減碼或觀望！'
+      : '✅ 1. 大盤非雙紅燈空頭（環境允許操作）';
+  }
+
+  const grade = getLiveStockGrade(s);
+  if (gradeEl) {
+    const isC = grade.grade === 'C';
+    gradeEl.className = `poc-item ${isC ? 'poc-warn' : 'poc-ok'}`;
+    gradeEl.textContent = isC
+      ? `⚠️ 2. 警戒：此股為「🔴 C 級建議避開」（${grade.avoidReasons.join('、')}）`
+      : `✅ 2. 此股評級「${grade.badgeLabel} ${grade.score}分」（無紅旗地雷）`;
+  }
+
+  if (limitChk) limitChk.checked = Boolean(isEditing);
+  if (stopChk) stopChk.checked = Boolean(isEditing);
+  return { marketBear, grade };
+}
+
 function openSimDrawer() {
   const s = state.selectedStock;
   if (!s || !s.kline) return;
@@ -1956,6 +2022,7 @@ function openSimDrawer() {
     el('sim-type-paper').checked = true; // 預設為模擬練習
   }
   checkRealConcentrationWarning(s);
+  refreshPreOrderChecklist(s, Boolean(held));
   drawer.classList.add('open');
 }
 
@@ -1964,11 +2031,32 @@ async function saveSimPosition() {
   if (!s) return;
   const isSim = !el('sim-type-real').checked;
 
-  // 若為實戰持股且達總持股 >= 3 或同題材 >= 2，跳出明確二次確認警示
+  // 【v4.3】實戰持股下單前 4 項防手滑檢查清單與集中度警示
   if (!isSim) {
+    const limitOk = Boolean(el('chk-pre-limit')?.checked);
+    const stopOk = Boolean(el('chk-pre-stop')?.checked);
+    if (!limitOk || !stopOk) {
+      alert('⚠️ 實戰下單防呆提醒：\n請先勾選「下單前 4 項防手滑檢查清單」第 3、4 項（確認使用限價單並會同步掛停損條件單）再登記！');
+      return;
+    }
+
+    const extraWarns = [];
+    const marketBear = Boolean(
+      state.marketWeather?.taiex?.light === 'red' &&
+      state.marketWeather?.otc?.light === 'red'
+    );
+    if (marketBear) {
+      extraWarns.push('⚠️ 今日大盤為「雙紅燈空頭」，逆勢買進風險極高。');
+    }
+    const grade = getLiveStockGrade(s);
+    if (grade.grade === 'C') {
+      extraWarns.push(`⚠️ 此股評級為「🔴 建議避開（C級）」：${grade.avoidReasons.join('、')}。`);
+    }
     const warnMsg = checkRealConcentrationWarning(s);
-    if (warnMsg) {
-      const ok = window.confirm(`${warnMsg}\n\n確定仍要新增這筆 [實戰持股] 嗎？`);
+    if (warnMsg) extraWarns.push(warnMsg);
+
+    if (extraWarns.length > 0) {
+      const ok = window.confirm(`${extraWarns.join('\n\n')}\n\n確定仍要新增這筆 [實戰持股] 嗎？`);
       if (!ok) return;
     }
   }
