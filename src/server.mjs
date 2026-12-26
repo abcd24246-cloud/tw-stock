@@ -62,6 +62,17 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+function sendCronAck(req, res, status, data) {
+  if (req.method === 'HEAD') {
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store'
+    });
+    return res.end();
+  }
+  return sendJson(res, status, data);
+}
+
 async function readBody(req) {
   const chunks = [];
   for await (const ch of req) chunks.push(ch);
@@ -232,7 +243,7 @@ export function createAppServer() {
       const pathname = url.pathname;
 
       if (pathname === '/healthz') {
-        return sendJson(res, 200, { ok: true, taipei: getTaipeiNow() });
+        return sendCronAck(req, res, 200, { ok: true, taipei: getTaipeiNow() });
       }
 
       // --- 訪問密碼鎖驗證 API ---
@@ -252,26 +263,26 @@ export function createAppServer() {
         return sendJson(res, 200, { ok: true });
       }
 
-      // --- 外部防休眠喚醒排程接口群（< 1 秒立即回傳 200 OK） ---
-      if (pathname === '/api/cron/morning-check' && req.method === 'GET') {
+      // --- 外部防休眠喚醒排程接口群（< 1 秒立即回傳 200 OK；同時支援 GET 與 HEAD 以防 cron-job.org 回報 Response data too big） ---
+      if (pathname === '/api/cron/morning-check' && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!verifyCronSecret(req, url)) {
-          return sendJson(res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
+          return sendCronAck(req, res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
         }
         const ack = triggerBackgroundCronJob('morning-check', () => runMorningUsCrashCheck(true));
-        return sendJson(res, 200, ack);
+        return sendCronAck(req, res, 200, ack);
       }
 
-      if (pathname === '/api/cron/check-holdings' && req.method === 'GET') {
+      if (pathname === '/api/cron/check-holdings' && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!verifyCronSecret(req, url)) {
-          return sendJson(res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
+          return sendCronAck(req, res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
         }
         const ack = triggerBackgroundCronJob('check-holdings', () => runIntradayHoldingsRadar());
-        return sendJson(res, 200, ack);
+        return sendCronAck(req, res, 200, ack);
       }
 
-      if (pathname === '/api/cron/news-sync' && req.method === 'GET') {
+      if (pathname === '/api/cron/news-sync' && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!verifyCronSecret(req, url)) {
-          return sendJson(res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
+          return sendCronAck(req, res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
         }
         const ack = triggerBackgroundCronJob('news-sync', async () => {
           const news = await syncNewsTrendsData(true);
@@ -283,15 +294,15 @@ export function createAppServer() {
             linePushSent: false // 嚴格遵守不發送 LINE 推播
           };
         });
-        return sendJson(res, 200, ack);
+        return sendCronAck(req, res, 200, ack);
       }
 
-      if (pathname === '/api/cron/daily-push' && req.method === 'GET') {
+      if (pathname === '/api/cron/daily-push' && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!verifyCronSecret(req, url)) {
-          return sendJson(res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
+          return sendCronAck(req, res, 403, { ok: false, error: 'Forbidden: Invalid CRON_SECRET' });
         }
         const ack = triggerBackgroundCronJob('daily-push', runDailyPostMarketLinePush);
-        return sendJson(res, 200, ack);
+        return sendCronAck(req, res, 200, ack);
       }
 
       if (pathname === '/api/cron/status' && req.method === 'GET') {

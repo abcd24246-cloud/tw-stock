@@ -150,7 +150,7 @@
 
 ## 六、`cron-job.org` 外部免費防休眠喚醒排程設定指南
 
-為避免免費雲端主機（Render Free Tier 閒置 15 分鐘休眠）錯過盤前、盤中與盤後監控，請至免費排程服務 **[cron-job.org](https://cron-job.org/)** 建立以下 **4 組 HTTP `GET` 排程**（時區請統一選擇 **`Asia/Taipei` (UTC+8)**；系統端點已實作 `< 1 秒` 非同步背景回傳，絕不觸發 30 秒逾時）：
+為避免免費雲端主機（Render Free Tier 閒置 15 分鐘休眠）錯過盤前、盤中與盤後監控，請至免費排程服務 **[cron-job.org](https://cron-job.org/)** 建立以下 **4 組排程**（時區請統一選擇 **`Asia/Taipei` (UTC+8)**；系統 `/healthz` 與 4 組 `/api/cron/*` 端點已同時支援 **`GET` 與 `HEAD`** 且 `< 1 秒` 非同步背景回傳。建議在 `cron-job.org` 的 **Advanced ➔ Request method 改選 `HEAD`**，回傳 0 byte 空本文，永久避免 Render 冷啟動載入頁觸發 `Response data too big` 自動停用！）：
 
 ### 排程 1：每日 08:30 美股隔夜重挫撤單警報
 * **URL**：`https://tw-stock-fygn.onrender.com/api/cron/morning-check?key=你的CRON_SECRET`
