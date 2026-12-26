@@ -434,21 +434,39 @@ export async function runMorningUsCrashCheck(forceRefresh = true) {
   };
 }
 
-async function sendLineReply(replyToken, text) {
+async function sendLineReply(replyToken, text, fallbackUserId = '') {
   const token = (process.env.LINE_CHANNEL_ACCESS_TOKEN || '').trim();
-  if (!token || !replyToken) return;
+  if (!token) return { ok: false, mode: 'no_token' };
 
-  await fetch('https://api.line.me/v2/bot/message/reply', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`
-    },
-    body: JSON.stringify({
-      replyToken,
-      messages: [{ type: 'text', text: text.slice(0, 4900) }]
-    })
-  }).catch(() => {});
+  const safeText = String(text || '').slice(0, 4900);
+  if (replyToken) {
+    try {
+      const res = await fetch('https://api.line.me/v2/bot/message/reply', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          replyToken,
+          messages: [{ type: 'text', text: safeText }]
+        })
+      });
+      if (res.ok) return { ok: true, mode: 'reply' };
+      const errTxt = await res.text().catch(() => '');
+      console.warn('[LINE Reply failed, falling back to Push]', res.status, errTxt.slice(0, 200));
+    } catch (err) {
+      console.warn('[LINE Reply error, falling back to Push]', err?.message || String(err));
+    }
+  }
+
+  try {
+    await sendLinePush(safeText, fallbackUserId);
+    return { ok: true, mode: 'push_fallback' };
+  } catch (pushErr) {
+    console.error('[LINE Push Fallback failed]', pushErr?.message || String(pushErr));
+    return { ok: false, mode: 'failed', error: pushErr?.message || String(pushErr) };
+  }
 }
 
 function getAppUrl() {
@@ -715,6 +733,7 @@ export async function buildDailyReportText(universe, positionsInput = null, budg
 export async function handleLineWebhookEvents(events = []) {
   for (const ev of events) {
     const uid = ev?.source?.userId || '';
+    try {
     if (uid) await rememberUserId(uid);
 
     if (ev.type === 'follow' && ev.replyToken) {
@@ -728,7 +747,7 @@ export async function handleLineWebhookEvents(events = []) {
         ``,
         `🔑 你的專屬 LINE_USER_ID 為：\n${uid || '請傳送「ID」查詢'}`
       ].join('\n');
-      await sendLineReply(ev.replyToken, msg);
+      await sendLineReply(ev.replyToken, msg, uid);
       continue;
     }
 
@@ -737,7 +756,7 @@ export async function handleLineWebhookEvents(events = []) {
       const upper = text.toUpperCase();
 
       if (upper === 'ID' || text === '我的ID') {
-        await sendLineReply(ev.replyToken, `🔑 你的專屬 LINE_USER_ID 是：\n${uid}`);
+        await sendLineReply(ev.replyToken, `🔑 你的專屬 LINE_USER_ID 是：\n${uid}`, uid);
         continue;
       }
 
@@ -758,7 +777,8 @@ export async function handleLineWebhookEvents(events = []) {
           `   ${ot.lightLabel}｜${ot.streakText}\n\n` +
           `🇺🇸 隔夜美股：費半 ${fmtUs(us.sox)} ｜ 那指 ${fmtUs(us.ixic)} ｜ 台積ADR ${fmtUs(us.tsm)}` +
           (w.tsmcPullAlert ? `\n\n${w.tsmcPullText}` : '') +
-          (us.crashAlert ? `\n\n${us.alertMessage}` : '')
+          (us.crashAlert ? `\n\n${us.alertMessage}` : ''),
+          uid
         );
         continue;
       }
@@ -768,7 +788,7 @@ export async function handleLineWebhookEvents(events = []) {
         const bVal = parseBudgetArg(budgetOnlyMatch[1]);
         if (bVal > 0) {
           await rememberLineBudget(bVal);
-          await sendLineReply(ev.replyToken, `✅ 已記住你的單筆預計投入預算：${fmtInt(bVal)} 元！`);
+          await sendLineReply(ev.replyToken, `✅ 已記住你的單筆預計投入預算：${fmtInt(bVal)} 元！`, uid);
           continue;
         }
       }
@@ -812,7 +832,7 @@ export async function handleLineWebhookEvents(events = []) {
           }
         }
         msgLines.push(`━━━━━━━━━━━━━━\n👉 ${getAppUrl()}`);
-        await sendLineReply(ev.replyToken, msgLines.join('\n'));
+        await sendLineReply(ev.replyToken, msgLines.join('\n'), uid);
         continue;
       }
 
@@ -822,7 +842,7 @@ export async function handleLineWebhookEvents(events = []) {
         if (argBudget > 0) await rememberLineBudget(argBudget);
         const universe = await buildScreenerData(false);
         const report = await buildDailyReportText(universe, null, argBudget > 0 ? argBudget : null);
-        await sendLineReply(ev.replyToken, report);
+        await sendLineReply(ev.replyToken, report, uid);
         continue;
       }
 
@@ -830,10 +850,10 @@ export async function handleLineWebhookEvents(events = []) {
         const universe = await buildScreenerData(false);
         const positions = await getPositions();
         if (positions.length === 0) {
-          await sendLineReply(ev.replyToken, `🔔 你目前還沒有登記持股喔！\n可輸入「買 2330 1000」或到網頁點「➕ 登記買進」：\n${getAppUrl()}`);
+          await sendLineReply(ev.replyToken, `🔔 你目前還沒有登記持股喔！\n可輸入「買 2330 1000」或到網頁點「➕ 登記買進」：\n${getAppUrl()}`, uid);
         } else {
           const report = await buildDailyReportText(universe, positions);
-          await sendLineReply(ev.replyToken, report);
+          await sendLineReply(ev.replyToken, report, uid);
         }
         continue;
       }
@@ -844,7 +864,7 @@ export async function handleLineWebhookEvents(events = []) {
         const code = buyMatch[2].toUpperCase();
         const stock = await getSingleStockDetail(code);
         if (!stock || !stock.kline) {
-          await sendLineReply(ev.replyToken, `找不到股號「${code}」，請確認股號是否正確喔！`);
+          await sendLineReply(ev.replyToken, `找不到股號「${code}」，請確認股號是否正確喔！`, uid);
           continue;
         }
         const buyPrice = roundToTaiwanTick(buyMatch[3] ? Number(buyMatch[3]) : stock.kline.close, 'nearest');
@@ -882,7 +902,8 @@ export async function handleLineWebhookEvents(events = []) {
           `✅ 已將【${stock.code} ${stock.name}】以「[模擬] ${isMidBuy ? '🐢中線' : '🏃短波段'}」加入盤中 5 分鐘雷達！\n` +
           `📥 登記買價：${fmtNum(buyPrice)} 元\n` +
           `🛑 停損觸發價：${fmtNum(stopPrice)} 元\n` +
-          `🎯 目標停利價：${fmtNum(targetPrice)} 元`
+          `🎯 目標停利價：${fmtNum(targetPrice)} 元`,
+          uid
         );
         continue;
       }
@@ -893,7 +914,7 @@ export async function handleLineWebhookEvents(events = []) {
         const list = await getPositions(true);
         const next = list.filter(x => x.code !== code);
         await savePositions(next);
-        await sendLineReply(ev.replyToken, `💰 已將 ${code} 從提醒管家中移除！`);
+        await sendLineReply(ev.replyToken, `💰 已將 ${code} 從提醒管家中移除！`, uid);
         continue;
       }
 
@@ -918,15 +939,26 @@ export async function handleLineWebhookEvents(events = []) {
       if (exact) {
         const stock = await getSingleStockDetail(exact.code);
         if (stock) {
-          await sendLineReply(ev.replyToken, formatSingleStockLineMsg(stock, universe.marketWeather, activeBudget));
+          await sendLineReply(ev.replyToken, formatSingleStockLineMsg(stock, universe.marketWeather, activeBudget), uid);
           continue;
         }
       }
 
       await sendLineReply(
         ev.replyToken,
-        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號＋單筆預算（如：2330 20000）\n• 「選股 20000」或「選股」\n• 「中線 20000」或「中線」\n• 「天氣」看雙大盤與隔夜美股\n• 「持股」看移動鎖利提醒`
+        `🤖 我沒認出「${text}」這檔台股～\n\n你可以輸入：\n• 股號＋單筆預算（如：2330 20000）\n• 「選股 20000」或「選股」\n• 「中線 20000」或「中線」\n• 「天氣」看雙大盤與隔夜美股\n• 「持股」看移動鎖利提醒`,
+        uid
       );
+    }
+    } catch (err) {
+      console.error('[LINE Event Error]', err?.message || String(err));
+      if (ev.replyToken || uid) {
+        await sendLineReply(
+          ev.replyToken,
+          `⚠️ 剛剛雲端剛睡醒或資料抓取逾時，請再傳一次指令喔！（錯誤：${(err?.message || String(err)).slice(0, 120)}）`,
+          uid
+        );
+      }
     }
   }
 }
